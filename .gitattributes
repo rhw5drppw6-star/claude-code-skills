@@ -1,0 +1,8 @@
+# Les scripts bash doivent garder des fins de ligne Unix, même clonés sous Windows
+# (sinon : « $'\r': command not found »).
+*.sh text eol=lf
+bin/* text eol=lf
+skills/scan-secrets/assets/hook-secrets text eol=lf
+skills/scan-secrets/assets/pre-commit text eol=lf
+# Le script PowerShell garde les fins de ligne Windows.
+*.ps1 text eol=crlf

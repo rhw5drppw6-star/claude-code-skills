@@ -109,6 +109,63 @@ Pour l'alias `cl`, ajoute à ton `~/.zshrc` (ou `~/.bashrc`) :
 alias cl='~/bin/claude-clean.sh'
 ```
 
+### Windows
+
+Ce dépôt est écrit et testé sur macOS. Sous Windows, **les commandes et les skills
+marchent tels quels** : ce sont des fichiers Markdown, que Claude Code lit dans
+`%USERPROFILE%\.claude\commands\` et `%USERPROFILE%\.claude\skills\`. Ce qui coince
+d'habitude, c'est l'installation : `install.sh` est un script Unix, PowerShell ne l'exécute pas.
+
+**Installation (PowerShell)** :
+
+```powershell
+git -c core.autocrlf=false clone https://github.com/rhw5drppw6-star/claude-code-skills.git
+cd claude-code-skills
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+`install.ps1` copie les commandes et les skills, refuse d'écraser un fichier existant sauf avec
+`-Force`, puis redémarre Claude Code. `-ExecutionPolicy Bypass` ne vaut que pour ce lancement :
+la politique de la machine n'est pas modifiée.
+
+**Pièges connus :**
+
+| Symptôme | Cause | Remède |
+|---|---|---|
+| `install.sh` ne fait rien, ou s'ouvre dans un éditeur | script Unix | utiliser `install.ps1` |
+| « l'exécution de scripts est désactivée sur ce système » | politique d'exécution PowerShell | lancer avec `-ExecutionPolicy Bypass`, comme ci-dessus |
+| accents illisibles dans les messages de l'installeur | ancien PowerShell 5.1 qui lit mal l'UTF-8 | sans gravité ; `install.ps1` est enregistré en UTF-8 avec BOM pour l'éviter |
+| les commandes n'apparaissent pas avec `/` | Claude Code pas redémarré, ou fichiers copiés au mauvais endroit | redémarrer ; vérifier `dir $env:USERPROFILE\.claude\commands` |
+| `$'\r': command not found` dans un script bash | fins de ligne converties en CRLF au clonage | recloner avec `git -c core.autocrlf=false clone …` (le `.gitattributes` du dépôt l'impose aussi) |
+| un hook ne se déclenche pas, ou tourne dans le mauvais shell | Claude Code lance les hooks avec Git Bash s'il le trouve, sinon PowerShell | installer [Git for Windows](https://git-scm.com/download/win) ; au besoin, définir `CLAUDE_CODE_GIT_BASH_PATH` vers son `bash.exe` |
+
+**Ce qui marche, et ce qui ne marche pas, sous Windows :**
+
+| Élément | Windows |
+|---|---|
+| commandes `/ancrer`, `/checkpoint`, `/reprise`, `/plan-directeur`, `/feuille-de-route` | oui |
+| skills `prompt-studio-optimizer`, `stagiaire` | oui |
+| skill `scan-secrets` | avec Docker Desktop ; hooks Git par Git Bash (non testé) |
+| skills `agy`, `revue-projet` et `bin/agy-delegate` | avec Git Bash, `python3` et le CLI Antigravity (non testé ; l'affichage de l'heure de remise à zéro utilise `date -r` de macOS) |
+| `cl` (`bin/claude-clean.sh`) | avec Git Bash, la boucle relance après une sortie manuelle (non testé) ; pas d'anti-veille |
+| relance automatique après `/checkpoint` (`hooks/checkpoint-relance.sh`) | **non** : demande `pkill`, absent de Git Bash |
+| `bin/planifier-reprise` | **non** : repose sur launchd, propre à macOS |
+| `bin/budget-tokens`, barre d'état et hooks de quota | avec `python3` dans le `PATH` de Git Bash (non testé) |
+
+Pour poser aussi les scripts et les hooks (avec Git Bash installé) :
+`powershell -ExecutionPolicy Bypass -File .\install.ps1 -AvecScripts`. Dans `settings.json`,
+les chemins s'écrivent alors en style Unix, par exemple `"~/.claude/hooks/quota-tour.sh"`.
+
+**À donner au Claude Code d'un PC Windows :**
+
+```
+Installe les commandes et skills de https://github.com/rhw5drppw6-star/claude-code-skills
+sous Windows : clone-le avec « git -c core.autocrlf=false clone », lis la section Windows
+du README, puis lance « powershell -ExecutionPolicy Bypass -File .\install.ps1 » (sans
+-Force : signale-moi les fichiers qui existent déjà). N'utilise pas install.sh. Ne touche
+pas à settings.json sans me montrer le changement. Dis-moi ensuite de redémarrer Claude Code.
+```
+
 ### Hooks
 
 Un hook n'agit qu'une fois déclaré dans `~/.claude/settings.json` (le script d'installation ne
