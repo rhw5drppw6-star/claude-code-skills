@@ -5,7 +5,8 @@
 #   ./install.sh --force      écrase
 #   ./install.sh --link       liens symboliques vers ce dépôt (suit les mises à jour)
 #
-# Pose aussi bin/claude-clean.sh dans ~/bin/ (la boucle checkpoint, alias cl).
+# Pose aussi bin/claude-clean.sh dans ~/bin/ (la boucle checkpoint, alias cl)
+# et hooks/checkpoint-relance.sh dans ~/.claude/hooks/ (sa relance automatique).
 # Redémarre Claude Code après : les commandes apparaissent avec /.
 
 set -e
@@ -26,7 +27,7 @@ done
 
 BIN="${CLAUDE_BIN:-$HOME/bin}"
 
-mkdir -p "$CIBLE/commands" "$CIBLE/skills" "$BIN"
+mkdir -p "$CIBLE/commands" "$CIBLE/skills" "$CIBLE/hooks" "$BIN"
 
 poser() {
   src="$1"; dst="$2"; nom="$3"
@@ -60,14 +61,20 @@ done
 echo "Script → $BIN/"
 poser "$SOURCE/bin/claude-clean.sh" "$BIN/claude-clean.sh" "claude-clean.sh"
 
+echo "Hook → $CIBLE/hooks/"
+poser "$SOURCE/hooks/checkpoint-relance.sh" "$CIBLE/hooks/checkpoint-relance.sh" "checkpoint-relance.sh"
+
 # Les scripts shell doivent rester exécutables.
-for f in "$CIBLE/skills/scan-secrets/assets/pre-commit" "$CIBLE/skills/scan-secrets/assets/hook-secrets" "$BIN/claude-clean.sh"; do
+for f in "$CIBLE/skills/scan-secrets/assets/pre-commit" "$CIBLE/skills/scan-secrets/assets/hook-secrets" "$BIN/claude-clean.sh" "$CIBLE/hooks/checkpoint-relance.sh"; do
   [ -f "$f" ] && chmod +x "$f"
 done
 
 echo
 echo "Terminé. Redémarre Claude Code, puis tape / pour voir les commandes."
 echo "Pour la boucle checkpoint, ajoute à ton ~/.zshrc :  alias cl='$BIN/claude-clean.sh'"
+echo "Pour la relance automatique après /checkpoint, déclare le hook Stop dans $CIBLE/settings.json :"
+echo '  "hooks": { "Stop": [ { "hooks": [ { "type": "command",'
+echo "      \"command\": \"$CIBLE/hooks/checkpoint-relance.sh\", \"timeout\": 5 } ] } ] }"
 if [ -d "$CIBLE/skills/scan-secrets" ]; then
   echo "scan-secrets a besoin de Docker. Pour poser le hook sur un dépôt :"
   echo "  $CIBLE/skills/scan-secrets/assets/hook-secrets poser <dépôt>"

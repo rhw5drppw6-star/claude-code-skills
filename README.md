@@ -1,8 +1,8 @@
 # Skills & commandes perso pour Claude Code
 
-Huit extensions que j'utilise au quotidien dans [Claude Code](https://claude.com/claude-code) :
-cinq commandes (`~/.claude/commands/`), trois skills (`~/.claude/skills/`) et un script
-shell (`bin/`) qui referme le cycle de mémoire.
+Dix extensions que j'utilise au quotidien dans [Claude Code](https://claude.com/claude-code) :
+cinq commandes (`~/.claude/commands/`), quatre skills (`~/.claude/skills/`), et un script
+shell (`bin/`) avec son hook (`hooks/`) qui referment le cycle de mémoire.
 Écrites en français, testées sur des dépôts réels.
 
 ## Ce qu'il y a dedans
@@ -33,6 +33,17 @@ cl                  # dans le dossier du projet
 cl --model opus     # les arguments passent au premier lancement
 ```
 
+Avec le hook Stop `hooks/checkpoint-relance.sh`, il n'y a même plus à quitter : dès que
+`/checkpoint` a écrit le trigger, le hook ferme la session après 5 s et `cl` la relance à
+neuf. Supprimer `_clear_trigger.txt` pendant ce délai annule la relance.
+
+| Variable | Effet |
+|---|---|
+| `CL_NO_RC=1` | sans Remote Control (activé par défaut : la session se pilote depuis l'app Claude ou claude.ai/code, sous le nom du dossier) |
+| `CL_FULL=1` | permissions totales (`--permission-mode bypassPermissions`), pour une session pilotée à distance sans personne devant l'écran. **Désactivé par défaut** : à n'utiliser que sur une machine et des dossiers de confiance |
+| `CL_NO_CAFFEINE=1` | laisse le Mac se mettre en veille (par défaut, `caffeinate` le garde éveillé tant que `cl` tourne ; l'écran peut s'éteindre) |
+| `CL_DELAI_RELANCE=<s>` | délai avant la relance automatique (5 s par défaut) |
+
 Un trigger périmé laissé par une session passée est archivé et ignoré, jamais rejoué.
 Le fil des checkpoints reste relisible dans `.claude/checkpoints/` — c'est là que
 `/reprise` va chercher.
@@ -50,6 +61,7 @@ Le fil des checkpoints reste relisible dans `.claude/checkpoints/` — c'est là
 |---|---|
 | `scan-secrets` | Barrière anti-fuite de secrets : TruffleHog dans Docker + un hook `pre-commit` **fail-closed**. La règle centrale : un code de sortie non nul sans résultats ne veut pas dire « propre », il veut dire *« je n'ai rien regardé »*. Le hook ne scanne que ce qui part au commit (2–4 s), l'audit `/scan-secrets` scanne le disque. |
 | `prompt-studio-optimizer` | Idée brute → spécification limpide + prompts atomiques testables. Sa première règle est de **savoir se taire** : une demande déjà précise ne reçoit aucune question. |
+| `revue-projet` | Revue complète avant une publication ou une reprise : plusieurs agents lancés en parallèle (audit de code, sécurité, conformité UE et stores, UI/UX et accessibilité, dépendances, continuité). Claude choisit les dimensions utiles, rédige les prompts, **vérifie lui-même chaque constat** et rend un plan d'action classé. Demande le CLI Antigravity et un wrapper `agy-delegate` (non fourni ici). |
 | `stagiaire` | Mode « stagiaire » : base théorique solide, zéro expérience terrain, zéro improvisation. Chaque demande passe par trois étapes — **recherche des sources**, **justification soumise à validation** (aucune écriture avant le « oui »), puis **exécution stricte** du cadre validé, sans extrapolation. Une validation ne couvre que la démarche pour laquelle elle a été donnée. |
 
 ## Installation
@@ -61,7 +73,8 @@ cd claude-code-skills
 ```
 
 Le script copie `commands/*.md` dans `~/.claude/commands/`, `skills/*` dans
-`~/.claude/skills/` et `bin/claude-clean.sh` dans `~/bin/`. Il refuse d'écraser un fichier existant sauf avec `--force`,
+`~/.claude/skills/`, `bin/claude-clean.sh` dans `~/bin/` et `hooks/checkpoint-relance.sh`
+dans `~/.claude/hooks/`. Il refuse d'écraser un fichier existant sauf avec `--force`,
 et `--link` pose des liens symboliques plutôt que des copies (pratique pour suivre
 les mises à jour du dépôt). Redémarre Claude Code ensuite : les commandes apparaissent
 avec `/`.
@@ -80,6 +93,16 @@ Pour l'alias `cl`, ajoute à ton `~/.zshrc` (ou `~/.bashrc`) :
 alias cl='~/bin/claude-clean.sh'
 ```
 
+Pour la relance automatique, déclare le hook dans `~/.claude/settings.json` :
+
+```json
+"hooks": {
+  "Stop": [
+    { "hooks": [ { "type": "command", "command": "~/.claude/hooks/checkpoint-relance.sh", "timeout": 5 } ] }
+  ]
+}
+```
+
 ### Portée
 
 - `~/.claude/commands/` et `~/.claude/skills/` → toutes tes sessions, tous tes projets.
@@ -87,7 +110,8 @@ alias cl='~/bin/claude-clean.sh'
 
 ### Dépendances
 
-Seul `scan-secrets` en a : **Docker** (il exécute l'image officielle
+`revue-projet` demande le CLI Antigravity (`agy`) et un wrapper `agy-delegate`.
+`scan-secrets` demande **Docker** (il exécute l'image officielle
 `trufflesecurity/trufflehog`). Son serveur MCP optionnel demande en plus le paquet Python
 `mcp`. Les cinq commandes et les deux autres skills n'ont besoin de rien d'autre que Claude Code.
 

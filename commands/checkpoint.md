@@ -4,7 +4,9 @@ argument-hint: [aspect à privilégier, optionnel]
 allowed-tools: Write, Read, Bash, Grep, Glob
 ---
 
-Analyse l'historique de notre session, puis écris `_clear_trigger.txt` dans le dossier courant.
+Analyse l'historique de notre session, puis écris `_clear_trigger.txt`. Emplacement :
+le chemin que donne `printf '%s' "${CLAUDE_CLEAN_TRIGGER:-}"` (Bash) s'il n'est pas vide —
+c'est le dossier d'où `cl` a été lancé, le seul qu'il surveille — sinon le dossier courant.
 
 $ARGUMENTS
 
@@ -82,8 +84,12 @@ Une suppression n'est jamais automatique : elle se propose.
 
 ---
 
-Une fois écrit, affiche le contenu du fichier pour que je puisse le corriger, puis dis :
-"Mémoire sauvegardée ! Tu peux quitter la session, le script va automatiquement te recréer un contexte propre."
-
-Si la session continue sans `/clear`, remplacer cette phrase par : le point de reprise est
-écrit, la purge est faite, et la suite du travail peut reprendre ici même.
+Une fois écrit, affiche le contenu du fichier, puis termine ton tour **sans rien lancer d'autre** :
+- si `CLAUDE_CLEAN_TRIGGER` n'était pas vide, dis :
+  "Mémoire sauvegardée ! La session repart à zéro dans quelques secondes avec ce prompt
+  (pour annuler : supprimer `_clear_trigger.txt` avant)." — le hook Stop
+  `~/.claude/hooks/checkpoint-relance.sh` ferme la session et `cl` la relance à neuf ;
+  le prompt reste corrigeable ensuite dans `.claude/checkpoints/` ;
+- sinon (session lancée sans `cl`), dis :
+  "Mémoire sauvegardée ! Cette session n'a pas été lancée par `cl` : quitte-la et relance
+  avec `cl` pour repartir sur ce prompt."
