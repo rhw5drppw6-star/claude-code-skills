@@ -1,8 +1,9 @@
 # Skills & commandes perso pour Claude Code
 
-Dix extensions que j'utilise au quotidien dans [Claude Code](https://claude.com/claude-code) :
-cinq commandes (`~/.claude/commands/`), quatre skills (`~/.claude/skills/`), et un script
-shell (`bin/`) avec son hook (`hooks/`) qui referment le cycle de mémoire.
+Ce que j'utilise au quotidien dans [Claude Code](https://claude.com/claude-code) :
+cinq commandes (`~/.claude/commands/`), cinq skills (`~/.claude/skills/`), quatre scripts
+(`bin/`) et quatre hooks (`hooks/`) : le cycle de mémoire, la délégation à un second agent,
+et un budget de tokens qui reprend seul le travail quand un quota revient.
 Écrites en français, testées sur des dépôts réels.
 
 ## Ce qu'il y a dedans
@@ -48,6 +49,20 @@ Un trigger périmé laissé par une session passée est archivé et ignoré, jam
 Le fil des checkpoints reste relisible dans `.claude/checkpoints/` — c'est là que
 `/reprise` va chercher.
 
+### Délégation et budget de tokens — `agy` · `budget-tokens` · `planifier-reprise`
+
+Claude pilote, un second agent ([Antigravity CLI](https://antigravity.google), `agy`) fait les
+lectures lourdes, et rien ne s'arrête bêtement quand un quota tombe.
+
+| Élément | Ce qu'il fait |
+|---|---|
+| skill `agy` + `bin/agy-delegate` | Délègue à `agy` en mode non interactif et ne rend que la réponse finale (liens dépouillés, sortie tronquée) ; le JSON complet de chaque run est archivé dans `~/.claude/agy-runs/`. Quota atteint → code de sortie **75** et heure de remise à zéro notée, sans relancer en boucle. Le skill dit quand déléguer, comment choisir le modèle, et impose de vérifier soi-même les points qui comptent. |
+| `bin/budget-tokens` | Prévision **mesurée** avant un travail : `--tours N` (coût médian et p90 d'un tour Claude, relevé par la barre d'état) et `--agy N` (tokens réels des derniers runs agy), comparés à ce qui reste dans chaque fenêtre. Dit « TIENT » ou « BLOQUÉ, planifier la reprise ». |
+| `bin/planifier-reprise` | Reprend un travail à l'heure de remise à zéro (ou au réveil du Mac) : session Claude neuve sur un prompt de reprise, session existante rouverte, ou simple commande. Clé unique, jamais doublée ; `--lister`, `--annuler`. **macOS** (LaunchAgent à usage unique). |
+| `hooks/statusline-quota.sh` | Barre d'état : fenêtres 5 h et 7 j avec leur heure de remise à zéro, contexte utilisé. Garde un relevé pour `budget-tokens` et, à 98 % d'une fenêtre, pose seul la reprise de la session. |
+| `hooks/quota-tour.sh` | Marque le quota au début de chaque tour, pour mesurer le coût réel d'un tour. |
+| `hooks/checkpoint-reminder.sh` | Au-delà de 40 prompts dans une session, puis tous les 25, rappelle à Claude de proposer un `/checkpoint`. |
+
 ### Cadrage et construction
 
 | Commande | Ce qu'elle fait |
@@ -61,7 +76,8 @@ Le fil des checkpoints reste relisible dans `.claude/checkpoints/` — c'est là
 |---|---|
 | `scan-secrets` | Barrière anti-fuite de secrets : TruffleHog dans Docker + un hook `pre-commit` **fail-closed**. La règle centrale : un code de sortie non nul sans résultats ne veut pas dire « propre », il veut dire *« je n'ai rien regardé »*. Le hook ne scanne que ce qui part au commit (2–4 s), l'audit `/scan-secrets` scanne le disque. |
 | `prompt-studio-optimizer` | Idée brute → spécification limpide + prompts atomiques testables. Sa première règle est de **savoir se taire** : une demande déjà précise ne reçoit aucune question. |
-| `revue-projet` | Revue complète avant une publication ou une reprise : plusieurs agents lancés en parallèle (audit de code, sécurité, conformité UE et stores, UI/UX et accessibilité, dépendances, continuité). Claude choisit les dimensions utiles, rédige les prompts, **vérifie lui-même chaque constat** et rend un plan d'action classé. Demande le CLI Antigravity et un wrapper `agy-delegate` (non fourni ici). |
+| `agy` | Délégation au CLI Antigravity — voir plus haut. |
+| `revue-projet` | Revue complète avant une publication ou une reprise : plusieurs agents lancés en parallèle (audit de code, sécurité, conformité UE et stores, UI/UX et accessibilité, dépendances, continuité). Claude choisit les dimensions utiles, rédige les prompts, **vérifie lui-même chaque constat** et rend un plan d'action classé. Demande le CLI Antigravity et `bin/agy-delegate`. |
 | `stagiaire` | Mode « stagiaire » : base théorique solide, zéro expérience terrain, zéro improvisation. Chaque demande passe par trois étapes — **recherche des sources**, **justification soumise à validation** (aucune écriture avant le « oui »), puis **exécution stricte** du cadre validé, sans extrapolation. Une validation ne couvre que la démarche pour laquelle elle a été donnée. |
 
 ## Installation
@@ -73,8 +89,8 @@ cd claude-code-skills
 ```
 
 Le script copie `commands/*.md` dans `~/.claude/commands/`, `skills/*` dans
-`~/.claude/skills/`, `bin/claude-clean.sh` dans `~/bin/` et `hooks/checkpoint-relance.sh`
-dans `~/.claude/hooks/`. Il refuse d'écraser un fichier existant sauf avec `--force`,
+`~/.claude/skills/`, les scripts de `bin/` dans `~/bin/` (à mettre dans le `PATH`) et les
+hooks de `hooks/` dans `~/.claude/hooks/`. Il refuse d'écraser un fichier existant sauf avec `--force`,
 et `--link` pose des liens symboliques plutôt que des copies (pratique pour suivre
 les mises à jour du dépôt). Redémarre Claude Code ensuite : les commandes apparaissent
 avec `/`.
@@ -93,10 +109,18 @@ Pour l'alias `cl`, ajoute à ton `~/.zshrc` (ou `~/.bashrc`) :
 alias cl='~/bin/claude-clean.sh'
 ```
 
-Pour la relance automatique, déclare le hook dans `~/.claude/settings.json` :
+### Hooks
+
+Un hook n'agit qu'une fois déclaré dans `~/.claude/settings.json` (le script d'installation ne
+touche pas à ce fichier). Garde ceux dont tu veux :
 
 ```json
+"statusLine": { "type": "command", "command": "~/.claude/hooks/statusline-quota.sh", "padding": 0 },
 "hooks": {
+  "UserPromptSubmit": [
+    { "hooks": [ { "type": "command", "command": "~/.claude/hooks/checkpoint-reminder.sh", "timeout": 5 } ] },
+    { "hooks": [ { "type": "command", "command": "~/.claude/hooks/quota-tour.sh", "timeout": 5 } ] }
+  ],
   "Stop": [
     { "hooks": [ { "type": "command", "command": "~/.claude/hooks/checkpoint-relance.sh", "timeout": 5 } ] }
   ]
@@ -110,10 +134,11 @@ Pour la relance automatique, déclare le hook dans `~/.claude/settings.json` :
 
 ### Dépendances
 
-`revue-projet` demande le CLI Antigravity (`agy`) et un wrapper `agy-delegate`.
+`agy` et `revue-projet` demandent le CLI Antigravity (`agy`) ; `agy-delegate` est fourni dans `bin/`.
+`budget-tokens` et les hooks demandent `python3`. `planifier-reprise` et l'anti-veille de `cl` sont propres à macOS.
 `scan-secrets` demande **Docker** (il exécute l'image officielle
 `trufflesecurity/trufflehog`). Son serveur MCP optionnel demande en plus le paquet Python
-`mcp`. Les cinq commandes et les deux autres skills n'ont besoin de rien d'autre que Claude Code.
+`mcp`. Les cinq commandes, `prompt-studio-optimizer` et `stagiaire` n'ont besoin de rien d'autre que Claude Code.
 
 ## Écrire la sienne
 

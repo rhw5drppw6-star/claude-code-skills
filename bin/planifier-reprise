@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# planifier-reprise — reprend un travail automatiquement quand un quota est recrédité.
+#
+# Pose un LaunchAgent à usage unique qui, à l'heure dite (ou au réveil du Mac si
+# celui-ci dormait), lance la reprise puis se désactive. Trois sortes de reprise :
+#
+#   planifier-reprise --quand Q --dossier D --prompt-fichier F    session Claude neuve (cl) sur ce prompt
+#   planifier-reprise --quand Q --dossier D --reprendre-session S  rouvre la session Claude S (cl --resume)
+#   planifier-reprise --quand Q --dossier D --commande "…"         commande sans terminal (ex. mission agy)
+#
+# Q : epoch Unix, +90m, +3h, +2d, ou une date « AAAA-MM-JJ HH:MM » (heure locale).
+# --cle K : identifiant ; une reprise de même clé déjà posée n'est pas doublée.
+# --lister : reprises en attente.  --annuler K : retire une reprise.
+# Les sessions Claude s'ouvrent dans une fenêtre Terminal (Remote Control actif via cl).
+# Journal et fichiers : ~/.claude/quota/reprises/<cle>/
+
+set -uo pipefail
+
+BASE="$HOME/.claude/quota/reprises"
+AGENTS="$HOME/Library/LaunchAgents"
+PREFIXE="com.one.reprise"
+CL="$HOME/bin/claude-clean.sh"
+mkdir -p "$BASE" "$AGENTS"
+
+notifier() {
+  osascript -e "display notification \"$1\" with title \"Reprise automatique\"" >/dev/null 2>&1 || true
+}
+
+vers_epoch() {
+  local q="$1" n
+  n=$(date +%s)
+  case "$q" in
+    +*m) echo $(( n + ${q:1:${#q}-2} * 60 )) ;;
+    +*h) echo $(( n + ${q:1:${#q}-2} * 3600 )) ;;
+    +*d) echo $(( n + ${q:1:${#q}-2} * 86400 )) ;;
+    *[!0-9]*) date -j -f "%Y-%m-%d %H:%M:%S" "$q:00" +%s 2>/dev/null ;;
+    *) echo "$q" ;;
+  esac
+}
+
+# Les jobs déjà exécutés restent chargés jusqu'à la déconnexion : on les décharge ici.
+nettoyer() {
+  local d cle
+  for d in "$BASE"/*/; do
+    [ -f "$d/fait" ] || continue
+    cle="$(basename "$d")"
+    launchctl bootout "gui/$(id -u)/$PREFIXE.$cle" 2>/dev/null || true
+  done
+}
+
+executer() {
+  local cle="$1" d="$BASE/$1"
+  [ -f "$d/quand" ] && [ ! -f "$d/fait" ] || exit 0
+  [ "$(date +%s)" -ge "$(cat "$d/quand")" ] || exit 0   # déclenchement calendaire anticipé : on attend
+  date '+%F %T' > "$d/fait"
+  rm -f "$AGENTS/$PREFIXE.$cle.plist"
+  if [ -f "$d/commande" ]; then
+    notifier "Reprise : $cle"
+    cd "$(cat "$d/dossier")" && bash -c "$(cat "$d/commande")" >> "$d/journal.log" 2>&1
+    echo "code de sortie : $?" >> "$d/journal.log"
+  else
+    open -a Terminal "$d/reprise.command"
+    notifier "Session Claude rouverte : $cle"
+  fi
+}
+
+QUAND="" DOSSIER="$PWD" CLE="" PROMPT_F="" SESSION="" COMMANDE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --quand) QUAND="$2"; shift 2 ;;
+    --dossier) DOSSIER="$2"; shift 2 ;;
+    --cle) CLE="$2"; shift 2 ;;
+    --prompt-fichier) PROMPT_F="$2"; shift 2 ;;
+    --reprendre-session) SESSION="$2"; shift 2 ;;
+    --commande) COMMANDE="$2"; shift 2 ;;
+    --executer) executer "$2"; exit 0 ;;
+    --lister)
+      for d in "$BASE"/*/; do
+        [ -f "$d/quand" ] && [ ! -f "$d/fait" ] || continue
+        printf '%s  %s  %s\n' "$(date -r "$(cat "$d/quand")" '+%a %d/%m %H:%M')" "$(basename "$d")" "$(cat "$d/sorte")"
+      done; exit 0 ;;
+    --annuler)
+      launchctl bootout "gui/$(id -u)/$PREFIXE.$2" 2>/dev/null || true
+      rm -f "$AGENTS/$PREFIXE.$2.plist"; [ -d "$BASE/$2" ] && date '+%F %T annulée' > "$BASE/$2/fait"
+      echo "reprise $2 annulée"; exit 0 ;;
+    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "planifier-reprise : option inconnue $1" >&2; exit 2 ;;
+  esac
+done
+
+[ -n "$QUAND" ] || { echo "planifier-reprise : --quand manquant" >&2; exit 2; }
+[ -n "$PROMPT_F$SESSION$COMMANDE" ] || { echo "planifier-reprise : rien à reprendre" >&2; exit 2; }
+EPOCH="$(vers_epoch "$QUAND")"
+[[ "$EPOCH" =~ ^[0-9]+$ ]] || { echo "planifier-reprise : date illisible : $QUAND" >&2; exit 2; }
+# launchd déclenche à la minute pile : on arrondit à la minute supérieure, sinon le job
+# partirait avant l'heure visée, ne ferait rien, et ne reviendrait pas.
+EPOCH=$(( (EPOCH + 59) / 60 * 60 ))
+DOSSIER="$(cd "$DOSSIER" && pwd)" || exit 2
+[ -n "$CLE" ] || CLE="reprise-$(date +%Y%m%d-%H%M%S)"
+CLE="$(printf '%s' "$CLE" | tr -c 'A-Za-z0-9._-' '-')"
+
+nettoyer
+D="$BASE/$CLE"
+if [ -f "$D/quand" ] && [ ! -f "$D/fait" ]; then
+  echo "reprise $CLE déjà posée pour le $(date -r "$(cat "$D/quand")" '+%a %d/%m à %H:%M')"; exit 0
+fi
+rm -rf "$D"; mkdir -p "$D"
+echo "$EPOCH" > "$D/quand"; echo "$DOSSIER" > "$D/dossier"
+
+if [ -n "$COMMANDE" ]; then
+  echo "commande" > "$D/sorte"; printf '%s\n' "$COMMANDE" > "$D/commande"
+else
+  if [ -n "$PROMPT_F" ]; then
+    cp "$PROMPT_F" "$D/prompt.txt" || exit 2
+    echo "session neuve" > "$D/sorte"
+    LANCE="exec \"$CL\" \"\$(cat \"$D/prompt.txt\")\""
+  else
+    echo "session $SESSION" > "$D/sorte"
+    LANCE="exec \"$CL\" --resume \"$SESSION\" \"Le quota d'usage a été recrédité. Fais le point : si la dernière tâche est inachevée, reprends-la là où elle s'est arrêtée ; sinon résume l'état et attends.\""
+  fi
+  printf '#!/bin/bash\ncd "%s" || exit 1\n%s\n' "$DOSSIER" "$LANCE" > "$D/reprise.command"
+  chmod 755 "$D/reprise.command"
+fi
+
+# Calendrier : mois/jour/heure/minute de la reprise (au réveil si le Mac dormait).
+read -r MO JO HE MI <<<"$(date -r "$EPOCH" '+%-m %-d %-H %-M')"
+PLIST="$AGENTS/$PREFIXE.$CLE.plist"
+cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$PREFIXE.$CLE</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>$0</string><string>--executer</string><string>$CLE</string></array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Month</key><integer>$MO</integer><key>Day</key><integer>$JO</integer><key>Hour</key><integer>$HE</integer><key>Minute</key><integer>$MI</integer></dict>
+  <key>StandardOutPath</key><string>$D/launchd.log</string>
+  <key>StandardErrorPath</key><string>$D/launchd.log</string>
+</dict>
+</plist>
+EOF
+launchctl bootstrap "gui/$(id -u)" "$PLIST" || { echo "planifier-reprise : launchctl a refusé $PLIST" >&2; exit 1; }
+echo "reprise $CLE posée pour le $(date -r "$EPOCH" '+%a %d/%m à %H:%M') ($(cat "$D/sorte"))"

@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# agy-delegate — délègue une tâche au CLI Antigravity (agy) en mode non-interactif,
+# permissions auto-approuvées, et ne renvoie que la réponse finale (compacte).
+# Le JSON complet est archivé dans ~/.claude/agy-runs/ pour relecture si besoin.
+#
+# Usage :
+#   agy-delegate [options] "prompt"
+#   agy-delegate [options] -f prompt.md
+#   echo "prompt" | agy-delegate [options]
+#
+# Options :
+#   -m MODEL      modèle agy (défaut : $AGY_MODEL ou gemini-3.8-flash-high)
+#   -e EFFORT     low|medium|high (défaut : high)
+#   -c CONV_ID    reprendre une conversation agy existante
+#   -d DIR        ajouter un dossier au workspace (répétable ; défaut : cwd)
+#   -t SECS       timeout agy (défaut : 0 = illimité)
+#   -n CHARS      tronquer la réponse affichée à N caractères (défaut : 6000)
+#   -s SCHEMA     schéma JSON (chaîne ou fichier) pour sortie structurée
+#   -q            silencieux : pas de pied de page (conv id / tokens)
+#   -f FILE       lire le prompt depuis un fichier
+#
+# Quota : si agy répond « quota reached … Resets in … », l'heure de remise à zéro est
+# notée dans ~/.claude/quota/agy.json et le script sort avec le code 75 (réessayer plus
+# tard). Tant que ce quota court, les lancements suivants sur le même modèle sortent
+# aussitôt en 75 sans appeler agy (AGY_IGNORER_QUOTA=1 pour forcer). Reprise :
+# planifier-reprise --quand <heure> --commande "<même commande>".
+set -euo pipefail
+
+MODEL="${AGY_MODEL:-gemini-3.8-flash-high}"
+EFFORT="high"
+CONV=""
+DIRS=()
+TIMEOUT="0"
+MAXCHARS=6000
+SCHEMA=""
+QUIET=0
+PROMPT_FILE=""
+
+while getopts "m:e:c:d:t:n:s:qf:h" opt; do
+  case "$opt" in
+    m) MODEL="$OPTARG" ;;
+    e) EFFORT="$OPTARG" ;;
+    c) CONV="$OPTARG" ;;
+    d) DIRS+=("$OPTARG") ;;
+    t) TIMEOUT="$OPTARG" ;;
+    n) MAXCHARS="$OPTARG" ;;
+    s) SCHEMA="$OPTARG" ;;
+    q) QUIET=1 ;;
+    f) PROMPT_FILE="$OPTARG" ;;
+    h) sed -n '2,22p' "$0"; exit 0 ;;
+    *) echo "option inconnue" >&2; exit 2 ;;
+  esac
+done
+shift $((OPTIND-1))
+
+if [[ -n "$PROMPT_FILE" ]]; then
+  PROMPT="$(cat "$PROMPT_FILE")"
+elif [[ $# -gt 0 ]]; then
+  PROMPT="$*"
+elif [[ ! -t 0 ]]; then
+  PROMPT="$(cat)"
+else
+  echo "agy-delegate : aucun prompt fourni (-h pour l'aide)" >&2; exit 2
+fi
+
+[[ ${#DIRS[@]} -eq 0 ]] && DIRS=("$PWD")
+
+QUOTA="$HOME/.claude/quota/agy.json"
+if [[ -z "${AGY_IGNORER_QUOTA:-}" && -f "$QUOTA" ]]; then
+  RAZ="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get(sys.argv[2],{}).get("raz",0)))' "$QUOTA" "$MODEL" 2>/dev/null || echo 0)"
+  if [[ "$RAZ" -gt "$(date +%s)" ]]; then
+    echo "agy-delegate : quota agy épuisé pour $MODEL jusqu'au $(date -r "$RAZ" '+%a %d/%m à %H:%M') (raz=$RAZ) — rien lancé." >&2
+    exit 75
+  fi
+fi
+
+RUNDIR="$HOME/.claude/agy-runs"
+mkdir -p "$RUNDIR"
+STAMP="$(date +%Y%m%d-%H%M%S)-$$"
+LOG="$RUNDIR/$STAMP.json"
+PROMPT_LOG="$RUNDIR/$STAMP.prompt.md"
+printf '%s\n' "$PROMPT" > "$PROMPT_LOG"
+printf '%s\n' "$MODEL" > "$RUNDIR/$STAMP.meta"   # modèle du run, lu par budget-tokens
+
+ARGS=(--dangerously-skip-permissions --output-format json
+      --model "$MODEL" --effort "$EFFORT" --print-timeout "${TIMEOUT}s")
+for d in "${DIRS[@]}"; do ARGS+=(--add-dir "$d"); done
+[[ -n "$CONV" ]] && ARGS+=(--conversation "$CONV")
+[[ -n "$SCHEMA" ]] && ARGS+=(--json-schema "$SCHEMA")
+
+# agy exige le prompt collé au drapeau : -p='…' (sinon il avale le flag suivant).
+set +e
+agy "${ARGS[@]}" -p="$PROMPT" > "$LOG" 2> "$RUNDIR/$STAMP.stderr"
+RC=$?
+set -e
+
+# Quota atteint : noter l'heure de remise à zéro et sortir en 75.
+RAZ="$(python3 - "$LOG" "$RUNDIR/$STAMP.stderr" "$QUOTA" "$MODEL" <<'PY'
+import json, os, re, sys, time
+log, err, quota, modele = sys.argv[1:5]
+texte = "".join(open(f, errors="replace").read() for f in (log, err) if os.path.exists(f))
+m = re.search(r"quota reached.*?Resets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", texte, re.S)
+if m:
+    h, mi, s = (int(x or 0) for x in m.groups())
+    raz = int(time.time()) + h * 3600 + mi * 60 + s
+    try: d = json.load(open(quota))
+    except Exception: d = {}
+    d[modele] = {"raz": raz, "constate": int(time.time()), "message": m.group(0)[:200]}
+    os.makedirs(os.path.dirname(quota), exist_ok=True)
+    open(quota + ".tmp", "w").write(json.dumps(d, indent=1)); os.replace(quota + ".tmp", quota)
+    print(raz)
+PY
+)"
+if [[ -n "$RAZ" ]]; then
+  echo "agy-delegate : quota agy atteint pour $MODEL, remise à zéro le $(date -r "$RAZ" '+%a %d/%m à %H:%M') (raz=$RAZ). log=$LOG" >&2
+  exit 75
+fi
+
+if [[ $RC -ne 0 || ! -s "$LOG" ]]; then
+  echo "agy-delegate : échec (rc=$RC). stderr :" >&2
+  tail -20 "$RUNDIR/$STAMP.stderr" >&2
+  exit "$RC"
+fi
+
+# Extraction compacte (python3 est toujours présent sur macOS).
+python3 - "$LOG" "$MAXCHARS" "$QUIET" <<'PY'
+import json, sys, os
+log, maxc, quiet = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1"
+raw = open(log, encoding="utf-8", errors="replace").read()
+# Le JSON final est la dernière ligne non vide (le reste éventuel = bruit).
+line = [l for l in raw.splitlines() if l.strip()][-1]
+try:
+    d = json.loads(line)
+except Exception:
+    print(raw[-maxc:]); sys.exit(0)
+resp = d.get("response") or d.get("result") or ""
+if isinstance(resp, (dict, list)):
+    resp = json.dumps(resp, ensure_ascii=False, indent=1)
+# Dépouillement des liens file:// (agy en produit à chaque référence) :
+# [nom](file:///…/chemin#L12-L15) -> `chemin:12-15`, sinon -> `nom`.
+import re, urllib.parse
+def _lien(m):
+    nom, url = m.group(1), m.group(2)
+    frag = ""
+    if "#L" in url:
+        url, anchor = url.split("#L", 1)
+        frag = ":" + anchor.replace("-L", "-")
+    chemin = urllib.parse.unquote(url.replace("file://", ""))
+    # chemin relatif au workspace courant si possible
+    for base in (os.getcwd() + "/", os.path.expanduser("~") + "/"):
+        if chemin.startswith(base):
+            chemin = chemin[len(base):]
+            break
+    nom = nom.strip("`")
+    if frag or chemin != nom:
+        return f"`{chemin}{frag}`"
+    return f"`{nom}`"
+resp = re.sub(r"\[([^\]]+)\]\((file://[^)\s]+)\)", _lien, resp)
+if len(resp) > maxc:
+    resp = resp[:maxc] + f"\n…[tronqué : {len(resp)} caractères au total, voir {log}]"
+print(resp.rstrip())
+if not quiet:
+    u = d.get("usage", {})
+    print(f"\n--- agy: status={d.get('status')} conv={d.get('conversation_id')} "
+          f"durée={d.get('duration_seconds', 0):.0f}s "
+          f"tokens in={u.get('input_tokens')} out={u.get('output_tokens')} "
+          f"log={log}")
+PY

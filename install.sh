@@ -5,8 +5,8 @@
 #   ./install.sh --force      écrase
 #   ./install.sh --link       liens symboliques vers ce dépôt (suit les mises à jour)
 #
-# Pose aussi bin/claude-clean.sh dans ~/bin/ (la boucle checkpoint, alias cl)
-# et hooks/checkpoint-relance.sh dans ~/.claude/hooks/ (sa relance automatique).
+# Pose aussi les scripts de bin/ dans ~/bin/ (cl, agy-delegate, budget-tokens,
+# planifier-reprise) et les hooks de hooks/ dans ~/.claude/hooks/.
 # Redémarre Claude Code après : les commandes apparaissent avec /.
 
 set -e
@@ -58,23 +58,28 @@ for d in "$SOURCE"/skills/*/; do
   poser "${d%/}" "$CIBLE/skills/$nom" "$nom"
 done
 
-echo "Script → $BIN/"
-poser "$SOURCE/bin/claude-clean.sh" "$BIN/claude-clean.sh" "claude-clean.sh"
+echo "Scripts → $BIN/"
+for f in "$SOURCE"/bin/*; do
+  poser "$f" "$BIN/$(basename "$f")" "$(basename "$f")"
+done
 
-echo "Hook → $CIBLE/hooks/"
-poser "$SOURCE/hooks/checkpoint-relance.sh" "$CIBLE/hooks/checkpoint-relance.sh" "checkpoint-relance.sh"
+echo "Hooks → $CIBLE/hooks/"
+for f in "$SOURCE"/hooks/*.sh; do
+  poser "$f" "$CIBLE/hooks/$(basename "$f")" "$(basename "$f")"
+done
 
 # Les scripts shell doivent rester exécutables.
-for f in "$CIBLE/skills/scan-secrets/assets/pre-commit" "$CIBLE/skills/scan-secrets/assets/hook-secrets" "$BIN/claude-clean.sh" "$CIBLE/hooks/checkpoint-relance.sh"; do
+for f in "$CIBLE/skills/scan-secrets/assets/pre-commit" "$CIBLE/skills/scan-secrets/assets/hook-secrets"; do
   [ -f "$f" ] && chmod +x "$f"
 done
+for f in "$SOURCE"/bin/*; do chmod +x "$BIN/$(basename "$f")" 2>/dev/null || true; done
+for f in "$SOURCE"/hooks/*.sh; do chmod +x "$CIBLE/hooks/$(basename "$f")" 2>/dev/null || true; done
 
 echo
 echo "Terminé. Redémarre Claude Code, puis tape / pour voir les commandes."
 echo "Pour la boucle checkpoint, ajoute à ton ~/.zshrc :  alias cl='$BIN/claude-clean.sh'"
-echo "Pour la relance automatique après /checkpoint, déclare le hook Stop dans $CIBLE/settings.json :"
-echo '  "hooks": { "Stop": [ { "hooks": [ { "type": "command",'
-echo "      \"command\": \"$CIBLE/hooks/checkpoint-relance.sh\", \"timeout\": 5 } ] } ] }"
+echo "Vérifie que $BIN est dans ton PATH (agy-delegate, budget-tokens, planifier-reprise)."
+echo "Les hooks ne sont actifs qu'une fois déclarés dans $CIBLE/settings.json : voir README, section « Hooks »."
 if [ -d "$CIBLE/skills/scan-secrets" ]; then
   echo "scan-secrets a besoin de Docker. Pour poser le hook sur un dépôt :"
   echo "  $CIBLE/skills/scan-secrets/assets/hook-secrets poser <dépôt>"
