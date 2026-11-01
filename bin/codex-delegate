@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# codex-delegate — délègue une tâche au CLI Codex (OpenAI, abonnement ChatGPT) en mode non interactif,
+# et ne renvoie que la réponse finale (compacte). Même niveau et même contrat qu'agy-delegate.
+# Le flux JSON complet est archivé dans ~/.claude/codex-runs/ pour relecture si besoin.
+#
+# Usage :
+#   codex-delegate [options] "prompt"
+#   codex-delegate [options] -f prompt.md
+#   echo "prompt" | codex-delegate [options]
+#
+# Options :
+#   -m MODEL      modèle Codex (défaut : $CODEX_MODEL, sinon celui de ~/.codex/config.toml)
+#   -e EFFORT     minimal|low|medium|high (défaut : high)
+#   -d DIR        dossier de travail ; répété : dossiers ajoutés en écriture (défaut : cwd)
+#   -S MODE       bac à sable : read-only | workspace-write (défaut) | danger-full-access
+#   -n CHARS      tronquer la réponse affichée à N caractères (défaut : 6000)
+#   -s SCHEMA     fichier de schéma JSON pour une sortie structurée
+#   -q            silencieux : pas de pied de page (thread / tokens)
+#   -f FILE       lire le prompt depuis un fichier
+#
+# Quota : si Codex répond « usage limit » ou « rate limit », l'heure de remise à zéro (quand Codex la
+# donne) est notée dans ~/.claude/quota/codex.json et le script sort avec le code 75. Tant que ce quota
+# court, les lancements suivants sur le même modèle sortent aussitôt en 75 sans appeler Codex
+# (CODEX_IGNORER_QUOTA=1 pour forcer). Reprise : planifier-reprise --quand <heure> --commande "<même commande>".
+#
+# Écart voulu avec agy-delegate : pas de mode « tout permis » par défaut. Codex écrit seulement dans le
+# dossier de travail et ceux ajoutés par -d (workspace-write) ; -S danger-full-access doit être demandé.
+# Aucune clé API n'est transmise : Codex doit répondre sur l'abonnement, pas facturer à l'appel.
+set -euo pipefail
+
+MODEL="${CODEX_MODEL:-}"
+EFFORT="high"
+DIRS=()
+SANDBOX="workspace-write"
+MAXCHARS=6000
+SCHEMA=""
+QUIET=0
+PROMPT_FILE=""
+
+while getopts "m:e:d:S:n:s:qf:h" opt; do
+  case "$opt" in
+    m) MODEL="$OPTARG" ;;
+    e) EFFORT="$OPTARG" ;;
+    d) DIRS+=("$OPTARG") ;;
+    S) SANDBOX="$OPTARG" ;;
+    n) MAXCHARS="$OPTARG" ;;
+    s) SCHEMA="$OPTARG" ;;
+    q) QUIET=1 ;;
+    f) PROMPT_FILE="$OPTARG" ;;
+    h) sed -n '2,26p' "$0"; exit 0 ;;
+    *) echo "option inconnue" >&2; exit 2 ;;
+  esac
+done
+shift $((OPTIND-1))
+
+if [[ -n "$PROMPT_FILE" ]]; then
+  PROMPT="$(cat "$PROMPT_FILE")"
+elif [[ $# -gt 0 ]]; then
+  PROMPT="$*"
+elif [[ ! -t 0 ]]; then
+  PROMPT="$(cat)"
+else
+  echo "codex-delegate : aucun prompt fourni (-h pour l'aide)" >&2; exit 2
+fi
+
+[[ ${#DIRS[@]} -eq 0 ]] && DIRS=("$PWD")
+CLE_QUOTA="${MODEL:-defaut}"
+
+QUOTA="$HOME/.claude/quota/codex.json"
+if [[ -z "${CODEX_IGNORER_QUOTA:-}" && -f "$QUOTA" ]]; then
+  RAZ="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get(sys.argv[2],{}).get("raz",0)))' "$QUOTA" "$CLE_QUOTA" 2>/dev/null || echo 0)"
+  if [[ "$RAZ" -gt "$(date +%s)" ]]; then
+    echo "codex-delegate : quota Codex épuisé pour $CLE_QUOTA jusqu'au $(date -r "$RAZ" '+%a %d/%m à %H:%M') (raz=$RAZ) — rien lancé." >&2
+    exit 75
+  fi
+fi
+
+RUNDIR="$HOME/.claude/codex-runs"
+mkdir -p "$RUNDIR"
+STAMP="$(date +%Y%m%d-%H%M%S)-$$"
+FLUX="$RUNDIR/$STAMP.jsonl"
+LOG="$RUNDIR/$STAMP.json"
+printf '%s\n' "$PROMPT" > "$RUNDIR/$STAMP.prompt.md"
+printf '%s\n' "$CLE_QUOTA" > "$RUNDIR/$STAMP.meta"   # modèle du run, lu par budget-tokens et le Poste
+
+ARGS=(exec --json --skip-git-repo-check -s "$SANDBOX" -C "${DIRS[0]}" -c "model_reasoning_effort=\"$EFFORT\"")
+for d in "${DIRS[@]:1}"; do ARGS+=(--add-dir "$d"); done
+[[ -n "$MODEL" ]] && ARGS+=(-m "$MODEL")
+[[ -n "$SCHEMA" ]] && ARGS+=(--output-schema "$SCHEMA")
+
+# Le prompt passe par l'entrée standard (« - ») : ni limite de ligne de commande, ni guillemets à échapper.
+# env -u : une clé posée dans l'environnement passerait devant la session ChatGPT et facturerait à l'appel.
+DEBUT="$(date +%s)"
+set +e
+printf '%s' "$PROMPT" | env -u OPENAI_API_KEY -u CODEX_API_KEY codex "${ARGS[@]}" - > "$FLUX" 2> "$RUNDIR/$STAMP.stderr"
+RC=$?
+set -e
+FIN="$(date +%s)"
+
+# Lecture du flux : réponse finale, jetons, erreur ; quota noté si atteint. Un résumé au format
+# d'agy-runs (.json) est écrit à côté, pour que budget-tokens et le Poste le lisent comme les autres.
+python3 - "$FLUX" "$RUNDIR/$STAMP.stderr" "$LOG" "$QUOTA" "$CLE_QUOTA" "$RC" "$((FIN - DEBUT))" "$MAXCHARS" "$QUIET" <<'PY'
+import json, os, re, sys, time
+flux, err, log, quota, modele, rc, duree, maxc, quiet = sys.argv[1:10]
+rc, duree, maxc, quiet = int(rc), int(duree), int(maxc), quiet == "1"
+texte_err = open(err, errors="replace").read() if os.path.exists(err) else ""
+reponse, usage, thread, erreurs = "", {}, None, []
+for ligne in open(flux, errors="replace"):
+    try:
+        e = json.loads(ligne)
+    except Exception:
+        continue
+    t = e.get("type")
+    if t == "thread.started":
+        thread = e.get("thread_id")
+    elif t == "item.completed" and (e.get("item") or {}).get("type") == "agent_message":
+        reponse = e["item"].get("text", "")
+    elif t == "turn.completed":
+        usage = e.get("usage") or {}
+    elif t in ("error", "turn.failed"):
+        erreurs.append(json.dumps(e, ensure_ascii=False))
+tout = " ".join(erreurs) + " " + texte_err
+quota_atteint = re.search(r"usage limit|rate limit|quota", tout, re.I) is not None
+statut = "SUCCESS" if rc == 0 and reponse and not erreurs else ("QUOTA" if quota_atteint else "ERROR")
+json.dump({
+    "status": statut, "response": reponse, "conversation_id": thread, "duration_seconds": duree,
+    "usage": {
+        "input_tokens": usage.get("input_tokens", 0) - usage.get("cached_input_tokens", 0),
+        "cache_read_tokens": usage.get("cached_input_tokens", 0),
+        "output_tokens": usage.get("output_tokens", 0),
+        "thinking_tokens": usage.get("reasoning_output_tokens", 0),
+    },
+    "erreurs": erreurs[-3:],
+}, open(log, "w"), ensure_ascii=False, indent=1)
+if statut == "QUOTA":
+    # Codex dit parfois « try again in 3 days 4 hours » ou « in 52 minutes » : on en tire la remise à zéro.
+    # Sans durée lisible, on retente dans une heure plutôt que d'inventer une date.
+    m = re.search(r"try again in ([^.\"]+)", tout, re.I)
+    secondes = 0
+    if m:
+        for n, u in re.findall(r"(\d+)\s*(day|hour|minute|second|jour|heure)", m.group(1), re.I):
+            secondes += int(n) * {"day": 86400, "jour": 86400, "hour": 3600, "heure": 3600, "minute": 60, "second": 1}[u.lower()]
+    raz = int(time.time()) + (secondes or 3600)
+    try:
+        d = json.load(open(quota))
+    except Exception:
+        d = {}
+    d[modele] = {"raz": raz, "constate": int(time.time()), "message": tout.strip()[:200]}
+    os.makedirs(os.path.dirname(quota), exist_ok=True)
+    open(quota + ".tmp", "w").write(json.dumps(d, indent=1)); os.replace(quota + ".tmp", quota)
+    print(f"codex-delegate : quota Codex atteint pour {modele}, remise à zéro vers le "
+          f"{time.strftime('%a %d/%m à %H:%M', time.localtime(raz))} (raz={raz}). log={log}", file=sys.stderr)
+    sys.exit(75)
+if statut != "SUCCESS":
+    print(f"codex-delegate : échec (rc={rc}). Erreurs :\n" + ("\n".join(erreurs) or texte_err[-2000:]), file=sys.stderr)
+    sys.exit(rc or 1)
+sortie = reponse if len(reponse) <= maxc else reponse[:maxc] + f"\n…[tronqué : {len(reponse)} caractères au total, voir {log}]"
+print(sortie.rstrip())
+if not quiet:
+    print(f"\n--- codex: status={statut} thread={thread} durée={duree}s "
+          f"tokens in={usage.get('input_tokens')} (cache {usage.get('cached_input_tokens')}) "
+          f"out={usage.get('output_tokens')} log={log}")
+PY
