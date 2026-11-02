@@ -18,6 +18,12 @@ quand le quota est atteint. Claude rédige un prompt autonome et complet, Codex 
 compacte et **vérifie lui-même** ce qui compte (fichiers écrits, tests, chiffres).
 
 Installé et connecté par le porteur le 2026-11-01 (Codex CLI 0.166.0, « Logged in using ChatGPT »).
+Modèle par défaut des runs délégués : `gpt-6.1-sol`, effort élevé (choisi par l'app ChatGPT le 2026-11-02).
+
+**Isolation (2026-11-02)** : l'app ChatGPT a branché sur `~/.codex` le contrôle de l'ordinateur et du navigateur
+et un serveur Roblox Studio. `codex-delegate` lance donc Codex avec `CODEX_HOME=~/.codex-delegue` : config
+minimale (modèle, effort, contrôle de l'ordinateur, navigateur et apps coupés), connexion partagée par un lien
+vers `~/.codex/auth.json`. Ne jamais lancer un Codex délégué sur `~/.codex`.
 
 ## Commande
 

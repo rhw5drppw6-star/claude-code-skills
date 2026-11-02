@@ -9,7 +9,7 @@
 #   echo "prompt" | codex-delegate [options]
 #
 # Options :
-#   -m MODEL      modèle Codex (défaut : $CODEX_MODEL, sinon celui de ~/.codex/config.toml)
+#   -m MODEL      modèle Codex (défaut : $CODEX_MODEL, sinon celui de ~/.codex-delegue/config.toml)
 #   -e EFFORT     minimal|low|medium|high (défaut : high)
 #   -d DIR        dossier de travail ; répété : dossiers ajoutés en écriture (défaut : cwd)
 #   -S MODE       bac à sable : read-only | workspace-write (défaut) | danger-full-access
@@ -26,7 +26,21 @@
 # Écart voulu avec agy-delegate : pas de mode « tout permis » par défaut. Codex écrit seulement dans le
 # dossier de travail et ceux ajoutés par -d (workspace-write) ; -S danger-full-access doit être demandé.
 # Aucune clé API n'est transmise : Codex doit répondre sur l'abonnement, pas facturer à l'appel.
+#
+# Isolation (2026-11-02) : l'app ChatGPT a branché sur ~/.codex le contrôle de l'ordinateur et du navigateur
+# (computer-use, browser, serveur node_repl / cua_repl) et un serveur Roblox Studio. Un agent lancé par un
+# programme ne doit pas pouvoir prendre la main sur l'écran : les runs délégués utilisent un CODEX_HOME à part
+# (~/.codex-delegue, config minimale : modèle et effort, fonctions de contrôle coupées), qui ne partage que
+# la connexion ChatGPT (auth.json en lien symbolique). Constaté : avec ~/.codex, un run voyait cua_repl et
+# Roblox_Studio même avec les -c de désactivation ; avec ~/.codex-delegue, plus aucun des deux.
 set -euo pipefail
+
+HOME_DELEGUE="${CODEX_DELEGUE_HOME:-$HOME/.codex-delegue}"
+if [[ ! -f "$HOME_DELEGUE/config.toml" ]]; then
+  echo "codex-delegate : $HOME_DELEGUE/config.toml manquant (config minimale des runs délégués) — rien lancé." >&2
+  exit 2
+fi
+[[ -e "$HOME_DELEGUE/auth.json" ]] || ln -s "$HOME/.codex/auth.json" "$HOME_DELEGUE/auth.json"
 
 MODEL="${CODEX_MODEL:-}"
 EFFORT="high"
@@ -92,7 +106,7 @@ for d in "${DIRS[@]:1}"; do ARGS+=(--add-dir "$d"); done
 # env -u : une clé posée dans l'environnement passerait devant la session ChatGPT et facturerait à l'appel.
 DEBUT="$(date +%s)"
 set +e
-printf '%s' "$PROMPT" | env -u OPENAI_API_KEY -u CODEX_API_KEY codex "${ARGS[@]}" - > "$FLUX" 2> "$RUNDIR/$STAMP.stderr"
+printf '%s' "$PROMPT" | env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME="$HOME_DELEGUE" codex "${ARGS[@]}" - > "$FLUX" 2> "$RUNDIR/$STAMP.stderr"
 RC=$?
 set -e
 FIN="$(date +%s)"
