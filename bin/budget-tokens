@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
-"""budget-tokens — prévision de consommation avant un travail (Claude et agy).
+"""budget-tokens — prévision de consommation avant un travail (Claude, agy et Codex).
 
 Usage :
   budget-tokens                    état des quotas et coûts observés
   budget-tokens --tours N          prévision pour N tours Claude
-  budget-tokens --agy N            prévision pour N runs agy (missions, agents)
+  budget-tokens --agy N            prévision pour N runs agy (missions, agents d'Essaim)
+  budget-tokens --codex N          prévision pour N runs Codex (codex-delegate)
   budget-tokens --json             même chose en JSON
 
 Sources (toutes mesurées, aucune valeur inventée) :
   Claude : ~/.claude/quota/claude.json et claude.log.jsonl, relevés par la barre d'état
            (pourcentages fournis par Claude Code) et par le hook quota-tour.sh ;
   agy    : ~/.claude/agy-runs/*.json (tokens de chaque run) et ~/.claude/quota/agy.json
-           (quota épuisé constaté par agy-delegate).
-La capacité d'une fenêtre agy n'est publiée nulle part : elle est ESTIMÉE d'après ce qui
+           (quota épuisé constaté par agy-delegate) ;
+  Codex  : ~/.claude/codex-runs/*.json (tokens de chaque run, cache compris) et
+           ~/.claude/quota/codex.json (quota épuisé constaté par codex-delegate).
+La capacité d'une fenêtre agy ou Codex n'est publiée nulle part : elle est ESTIMÉE d'après ce qui
 a été consommé avant le dernier épuisement constaté. Elle est affichée comme telle.
 """
 import argparse, glob, json, os, re, statistics, time
 
 Q = os.path.expanduser("~/.claude/quota")
 RUNS = os.path.expanduser("~/.claude/agy-runs")
+RUNS_CODEX = os.path.expanduser("~/.claude/codex-runs")
 FENETRE_LONGUE_H = 168   # plus long délai de remise à zéro agy observé : ~167 h
 FENETRE_COURTE_H = 5
 MOTIF_QUOTA = re.compile(r"quota reached.*?Resets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", re.S)
@@ -112,15 +116,74 @@ def etat_agy():
             "conso_depuis_raz": conso}
 
 
+def runs_codex():
+    """Runs de codex-delegate. input_tokens y exclut le cache : le total les additionne."""
+    runs = []
+    for f in sorted(glob.glob(os.path.join(RUNS_CODEX, "*.json"))):
+        try:
+            d = json.load(open(f, errors="replace"))
+            debut = time.mktime(time.strptime(os.path.basename(f)[:15], "%Y%m%d-%H%M%S"))
+        except Exception:
+            continue
+        u = d.get("usage") or {}
+        total = sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_tokens", "output_tokens"))
+        meta = f[:-5] + ".meta"
+        modele = open(meta).read().strip() if os.path.exists(meta) else None
+        runs.append({"debut": debut, "fin": debut + (d.get("duration_seconds") or 0), "total": total,
+                     "statut": d.get("status"), "modele": modele})
+    return runs
+
+
+def etat_codex():
+    runs = runs_codex()
+    ok = [r["total"] for r in runs if r["statut"] == "SUCCESS" and r["total"]][-40:]
+    try:
+        constats = json.load(open(os.path.join(Q, "codex.json")))
+    except Exception:
+        constats = {}
+    maintenant = time.time()
+    epuises = {m: c for m, c in constats.items() if c.get("raz", 0) > maintenant}
+    # Capacité : ce qui a été consommé dans les 7 jours qui ont précédé le dernier épuisement.
+    quotas = [r for r in runs if r["statut"] == "QUOTA"]
+    capacite = conso = None
+    if quotas:
+        e = quotas[-1]
+        capacite = sum(r["total"] for r in runs if e["fin"] - FENETRE_LONGUE_H * 3600 <= r["debut"] <= e["fin"])
+        raz = max((c.get("raz", 0) for c in constats.values()), default=0)
+        if raz and raz <= maintenant:
+            conso = sum(r["total"] for r in runs if r["debut"] >= raz)
+    return {"median_run": statistics.median(ok) if ok else None, "p90_run": quantile(ok, 0.9),
+            "n_runs": len(ok), "epuises": epuises, "capacite_estimee": capacite,
+            "conso_depuis_raz": conso,
+            "runs_5h": sum(1 for r in runs if r["debut"] >= maintenant - FENETRE_COURTE_H * 3600),
+            "runs_7j": sum(1 for r in runs if r["debut"] >= maintenant - FENETRE_LONGUE_H * 3600),
+            "tokens_7j": sum(r["total"] for r in runs if r["debut"] >= maintenant - FENETRE_LONGUE_H * 3600)}
+
+
+def prevision(n, g, nom):
+    besoin, besoin90 = n * g["median_run"], n * g["p90_run"]
+    ligne = f"  prévision {n} runs {nom} : ~{besoin/1e6:.1f} M tokens (p90 {besoin90/1e6:.1f} M)"
+    if g["epuises"]:
+        ligne += " → BLOQUÉ par le quota : planifier la reprise"
+    elif g["capacite_estimee"] and g["conso_depuis_raz"] is not None:
+        reste = g["capacite_estimee"] - g["conso_depuis_raz"]
+        ligne += f" pour ~{reste/1e6:.0f} M estimés restants → " + (
+            "TIENT" if besoin90 <= reste else "TIENT SI MÉDIAN" if besoin <= reste else "NE TIENT PAS")
+    elif not g["capacite_estimee"]:
+        ligne += " (capacité inconnue : aucun épuisement encore constaté)"
+    return ligne
+
+
 def main():
     p = argparse.ArgumentParser(description="Prévision de consommation (Claude et agy).")
     p.add_argument("--tours", type=int, default=0)
     p.add_argument("--agy", type=int, default=0)
+    p.add_argument("--codex", type=int, default=0)
     p.add_argument("--json", action="store_true")
     a = p.parse_args()
-    c, g = etat_claude(), etat_agy()
+    c, g, x = etat_claude(), etat_agy(), etat_codex()
     if a.json:
-        print(json.dumps({"claude": c, "agy": g}, ensure_ascii=False, default=str, indent=1))
+        print(json.dumps({"claude": c, "agy": g, "codex": x}, ensure_ascii=False, default=str, indent=1))
         return
     print("CLAUDE")
     if not c["disponible"]:
@@ -151,15 +214,23 @@ def main():
         if g["conso_depuis_raz"] is not None:
             print(f"  consommé depuis la dernière remise à zéro : {g['conso_depuis_raz']/1e6:.1f} M tokens")
     if a.agy and g["median_run"]:
-        besoin, besoin90 = a.agy * g["median_run"], a.agy * g["p90_run"]
-        ligne = f"  prévision {a.agy} runs : ~{besoin/1e6:.1f} M tokens (p90 {besoin90/1e6:.1f} M)"
-        if g["epuises"]:
-            ligne += " → BLOQUÉ par le quota : planifier la reprise"
-        elif g["capacite_estimee"] and g["conso_depuis_raz"] is not None:
-            reste = g["capacite_estimee"] - g["conso_depuis_raz"]
-            ligne += f" pour ~{reste/1e6:.0f} M estimés restants → " + (
-                "TIENT" if besoin90 <= reste else "TIENT SI MÉDIAN" if besoin <= reste else "NE TIENT PAS")
-        print(ligne)
+        print(prevision(a.agy, g, "agy"))
+    print("CODEX")
+    for m, e in x["epuises"].items():
+        print(f"  QUOTA ÉPUISÉ ({m}) jusqu'au {heure(e['raz'])}")
+    if x["median_run"]:
+        print(f"  coût mesuré d'un run : médiane {x['median_run']/1e6:.2f} M tokens, p90 {x['p90_run']/1e6:.2f} M"
+              f" ({x['n_runs']} derniers runs réussis, cache compris)")
+    else:
+        print("  aucun run réussi archivé (~/.claude/codex-runs)")
+    print(f"  activité : {x['runs_5h']} runs sur 5 h, {x['runs_7j']} runs sur 7 jours"
+          f" ({x['tokens_7j']/1e6:.1f} M tokens)")
+    if x["capacite_estimee"]:
+        print(f"  capacité d'une fenêtre (ESTIMÉE sur le dernier épuisement) : ~{x['capacite_estimee']/1e6:.0f} M tokens")
+        if x["conso_depuis_raz"] is not None:
+            print(f"  consommé depuis la dernière remise à zéro : {x['conso_depuis_raz']/1e6:.1f} M tokens")
+    if a.codex and x["median_run"]:
+        print(prevision(a.codex, x, "Codex"))
 
 
 if __name__ == "__main__":
