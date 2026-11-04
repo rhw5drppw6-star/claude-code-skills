@@ -11,7 +11,8 @@
 # Q : epoch Unix, +90m, +3h, +2d, ou une date « AAAA-MM-JJ HH:MM » (heure locale).
 # --cle K : identifiant ; une reprise de même clé déjà posée n'est pas doublée.
 # --lister : reprises en attente.  --annuler K : retire une reprise.
-# Les sessions Claude s'ouvrent dans une fenêtre Terminal (Remote Control actif via cl).
+# Les sessions Claude s'ouvrent dans un onglet de l'Atelier Agents s'il est ouvert, sinon dans une
+# fenêtre Terminal (Remote Control actif via cl dans les deux cas).
 # Journal et fichiers : ~/.claude/quota/reprises/<cle>/
 
 set -uo pipefail
@@ -38,6 +39,21 @@ vers_epoch() {
   esac
 }
 
+# Si l'Atelier Agents est ouvert, la session y prend un onglet au lieu d'une fenêtre de plus. Sans réponse
+# « ok » de sa part (app fermée, refus, délai dépassé) : code non nul, et la fenêtre Terminal prend le relais.
+ouvrir_dans_atelier() {
+  local socket="$HOME/.claude/atelier/app.sock"
+  [ -S "$socket" ] || return 1
+  python3 - "$socket" "$1" <<'PY' 2>/dev/null
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(8)
+s.connect(sys.argv[1])
+s.sendall((sys.argv[2] + "\n").encode())
+sys.exit(0 if s.recv(16).startswith(b"ok") else 1)
+PY
+}
+
 # Les jobs déjà exécutés restent chargés jusqu'à la déconnexion : on les décharge ici.
 nettoyer() {
   local d cle
@@ -58,6 +74,8 @@ executer() {
     notifier "Reprise : $cle"
     cd "$(cat "$d/dossier")" && bash -c "$(cat "$d/commande")" >> "$d/journal.log" 2>&1
     echo "code de sortie : $?" >> "$d/journal.log"
+  elif ouvrir_dans_atelier "$d/reprise.command"; then
+    notifier "Session Claude ouverte dans l'Atelier : $cle"
   else
     open -a Terminal "$d/reprise.command"
     notifier "Session Claude rouverte : $cle"
