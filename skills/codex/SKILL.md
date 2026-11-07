@@ -35,6 +35,8 @@ echo "prompt" | codex-delegate -d "$PWD"
 - **-d** : le premier dossier est le dossier de travail ; les suivants sont ajoutés en écriture.
 - **-S** : bac à sable. `workspace-write` par défaut, donc Codex n'écrit que dans les dossiers de `-d`.
   `read-only` pour une lecture ou un audit. `danger-full-access` seulement si c'est demandé et justifié.
+- **-N** : ouvre le réseau. Sans lui, ni réseau dans le bac à sable ni recherche web de Codex
+  (`web_search="disabled"`, depuis le 2026-11-07). Une recherche sur le web demande donc `-N`.
 - Archive : `~/.claude/codex-runs/<horodatage>-<pid>.{prompt.md,jsonl,json,meta,stderr}`. Le `.json` a le
   format d'agy-runs (status, response, usage).
 - Quota : `~/.claude/quota/codex.json` ; code **75**, ne pas relancer en boucle :
