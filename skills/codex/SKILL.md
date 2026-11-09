@@ -46,9 +46,9 @@ echo "prompt" | codex-delegate -d "$PWD"
 
 - **Aucune clé API** : `codex-delegate` retire `OPENAI_API_KEY` de l'environnement. Codex doit répondre sur
   l'abonnement ChatGPT, jamais facturer à l'appel.
-- **Code Centaure** : Codex est un codeur du circuit au même titre qu'agy, mais seulement par le harnais
-  (fiche → `outils.mission --preparer` → codeur → vérifications → inspection par Claude → commit). Jamais de
-  Codex qui écrit dans un bloc Centaure hors de ce circuit.
+- **Projet à circuit de code** : si un projet impose son propre circuit (fiche de mission, harnais,
+  vérifications, inspection par Claude, commit), Codex y code au même titre qu'agy, mais seulement par ce
+  circuit. Jamais d'écriture hors du circuit dans un tel projet.
 - Ne jamais lancer `codex` interactif depuis Claude : il attend une saisie au clavier.
 - Prompt au format du skill `agy` (contexte, tâche, contraintes, format de sortie compact) : Codex ne voit
   rien de la conversation.
