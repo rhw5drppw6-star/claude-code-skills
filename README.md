@@ -49,6 +49,20 @@ Un trigger périmé laissé par une session passée est archivé et ignoré, jam
 Le fil des checkpoints reste relisible dans `.claude/checkpoints/` — c'est là que
 `/reprise` va chercher.
 
+### Skills amovibles, pour tous les modèles — `skills-modeles`
+
+Un interrupteur par skill et par modèle (Claude, Codex, agy) : un lien vers ce dépôt, posé ou enlevé.
+
+```bash
+skills-modeles                               # état
+skills-modeles activer tous                  # les trois modèles
+skills-modeles retirer scan-secrets codex    # un skill, un modèle
+```
+
+Rien n'est effacé : une copie adaptée déjà en place est rangée dans `skills-inactifs`, puis reprise à la réactivation.
+« tous » n'active pas un skill de délégation dans le modèle qu'il appelle. Effet dans les sessions ouvertes ensuite.
+Tests : `python3 -m unittest discover tests`.
+
 ### Délégation et budget de tokens — `agy` · `budget-tokens` · `planifier-reprise`
 
 Claude pilote, un second agent ([Antigravity CLI](https://antigravity.google), `agy`) fait les
@@ -58,6 +72,8 @@ lectures lourdes, et rien ne s'arrête bêtement quand un quota tombe.
 |---|---|
 | skill `agy` + `bin/agy-delegate` | Délègue à `agy` en mode non interactif et ne rend que la réponse finale (liens dépouillés, sortie tronquée) ; le JSON complet de chaque run est archivé dans `~/.claude/agy-runs/`. Quota atteint → code de sortie **75** et heure de remise à zéro notée, sans relancer en boucle. Le skill dit quand déléguer, comment choisir le modèle, et impose de vérifier soi-même les points qui comptent. |
 | skill `codex` + `bin/codex-delegate` | Le jumeau d'`agy-delegate` pour [Codex CLI](https://github.com/openai/codex) (OpenAI, connexion par l'abonnement ChatGPT) : même usage, archive dans `~/.claude/codex-runs/`, quota noté dans `~/.claude/quota/codex.json` et code **75**. Bac à sable `workspace-write` par défaut (Codex n'écrit que dans les dossiers donnés par `-d`), et aucune clé API transmise. |
+| skill `claude` + `bin/claude-delegate` | Le même contrat pour Claude Code (abonnement Claude), pour que Codex et agy puissent rendre une tâche à Claude : archive dans `~/.claude/claude-runs/`, code **75** sur quota (refus d'avance si la barre d'état relève 5 h ou 7 j ≥ 90 %). `workspace-write` par défaut : modifications limitées aux dossiers de `-d`, Bash dans le bac à sable de Claude Code (réseau coupé), lectures sensibles bloquées (clés, connexions, et les chemins de `~/.claude/claude-delegue-interdits.txt`). Ni hooks, ni réglages, ni serveurs MCP. Délégations en chaîne plafonnées par `ATELIER_PROFONDEUR`. |
+| `bin/atelier-mcp` | **Connecteur MCP commun** aux trois interfaces (Claude Code, Codex, Antigravity) : outils `deleguer` (à claude, codex ou agy, en arrière-plan ; ou par **rôle** : cadrage, revue, code, tests, exploration, interface, redaction, simple), `choisir`, `suivre`, `lister`, `annuler`, `quotas`. La répartition des rôles vit dans `~/.claude/atelier/repartition.json` (créé au premier usage, modifiable) : premier fournisseur disponible qui n'est pas l'auteur ; un repli sur le suivant quand un quota bloque demande `accepter_repli` (accord du porteur). Python sans dépendance. Dossier de travail obligatoire et contrôlé (ni racine, ni dossier personnel entier, ni chemin interdit ; pour codex et agy, ni un dossier qui en contient un), mode `lecture` par défaut, jamais « tout permis », 2 tâches en parallèle au plus, chaînes plafonnées. Tâches dans `~/.claude/atelier-taches/`. Installé en lien ; à déclarer dans chaque application (`claude mcp add --scope user atelier -- ~/.local/bin/atelier-mcp`, `[mcp_servers.atelier]` de `~/.codex/config.toml`, `mcpServers` de `~/.gemini/config/mcp_config.json`). |
 | `bin/budget-tokens` | Prévision **mesurée** avant un travail : `--tours N` (coût médian et p90 d'un tour Claude, relevé par la barre d'état) `--agy N` (tokens réels des derniers runs agy) et `--codex N` (même chose pour codex-delegate), comparés à ce qui reste dans chaque fenêtre. Dit « TIENT » ou « BLOQUÉ, planifier la reprise ». |
 | `bin/planifier-reprise` | Reprend un travail à l'heure de remise à zéro (ou au réveil du Mac) : session Claude neuve sur un prompt de reprise, session existante rouverte, ou simple commande. Clé unique, jamais doublée ; `--lister`, `--annuler`. **macOS** (LaunchAgent à usage unique). |
 | `hooks/statusline-quota.sh` | Barre d'état : fenêtres 5 h et 7 j avec leur heure de remise à zéro, contexte utilisé. Garde un relevé pour `budget-tokens` et, à 98 % d'une fenêtre, pose seul la reprise de la session. |

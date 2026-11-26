@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# claude-delegate — délègue une tâche à la CLI Claude Code (abonnement Claude) en mode non interactif,
+# et ne renvoie que la réponse finale (compacte). Jumeau de codex-delegate et d'agy-delegate : même contrat,
+# pour que Codex, agy (ou un script) puissent rendre une tâche à Claude.
+# Le flux JSON complet est archivé dans ~/.claude/claude-runs/.
+#
+# Usage :
+#   claude-delegate [options] "prompt"
+#   claude-delegate [options] -f prompt.md
+#   echo "prompt" | claude-delegate [options]
+#
+# Options :
+#   -m MODEL      modèle (opus, sonnet, haiku ou nom complet ; défaut : $CLAUDE_DELEGUE_MODEL, sinon celui de la CLI)
+#   -e EFFORT     low|medium|high|xhigh|max (défaut : celui de la CLI)
+#   -d DIR        dossier de travail ; répété : dossiers ajoutés en écriture (défaut : cwd)
+#   -S MODE       read-only | workspace-write (défaut) | danger-full-access
+#   -N            donner la recherche et la lecture web (WebSearch, WebFetch) ; coupées par défaut
+#   -t TOURS      plafond de tours d'agent (défaut : 40)
+#   -n CHARS      tronquer la réponse affichée à N caractères (défaut : 6000)
+#   -s SCHEMA     fichier de schéma JSON pour une sortie structurée
+#   -q            silencieux : pas de pied de page
+#   -f FILE       lire le prompt depuis un fichier
+#
+# Bac à sable :
+#   read-only        outils Read, Grep, Glob seulement ; rien d'autre n'est permis.
+#   workspace-write  + Edit, Write et Bash ; les modifications ne sont acceptées que dans les dossiers de -d,
+#                    et Bash tourne dans le bac à sable de Claude Code (écriture limitée aux mêmes dossiers,
+#                    réseau coupé, lecture des dossiers sensibles bloquée). Une commande hors bac à sable
+#                    est refusée, jamais demandée. Conséquence : pas de délégation en chaîne depuis Bash
+#                    dans ce mode (réseau coupé) ; elle demande danger-full-access.
+#   danger-full-access  tout permis (bypassPermissions) : seulement si c'est demandé et justifié.
+#
+# Isolation : aucun hook, aucun réglage utilisateur ni projet (--setting-sources ""), aucun serveur MCP
+# (--strict-mcp-config : ni contrôle de l'écran, ni navigateur, ni connecteurs), session non enregistrée.
+# Lectures interdites : clés, connexions, sessions Claude, et les chemins de ~/.claude/claude-delegue-interdits.txt. ANTHROPIC_API_KEY et
+# ANTHROPIC_AUTH_TOKEN sont retirés : Claude répond sur l'abonnement, jamais facturé à l'appel.
+#
+# Quota : ce run consomme le MÊME abonnement Claude que la session du porteur. Refus d'avance (code 75)
+# si la barre d'état a relevé 5 h ou 7 j ≥ CLAUDE_DELEGUE_SEUIL % (défaut 90) depuis moins de 6 h, ou si un
+# quota constaté court encore (~/.claude/quota/claude-delegue.json). Pendant le run, un rate_limit_event
+# « rejected » note la remise à zéro et sort en 75. CLAUDE_IGNORER_QUOTA=1 pour forcer.
+# Reprise : planifier-reprise --quand <heure> --commande "<même commande>".
+#
+# Profondeur : ATELIER_PROFONDEUR compte les délégations en chaîne (Claude → Codex → Claude…). Au-delà de
+# ATELIER_PROFONDEUR_MAX (défaut 2), refus : évite les boucles qui videraient les quotas.
+set -euo pipefail
+
+MODEL="${CLAUDE_DELEGUE_MODEL:-}"
+EFFORT=""
+DIRS=()
+SANDBOX="workspace-write"
+MAXCHARS=6000
+SCHEMA=""
+QUIET=0
+PROMPT_FILE=""
+RESEAU=0
+TOURS=40
+
+while getopts "m:e:d:S:n:s:qf:Nt:h" opt; do
+  case "$opt" in
+    m) MODEL="$OPTARG" ;;
+    e) EFFORT="$OPTARG" ;;
+    d) DIRS+=("$OPTARG") ;;
+    S) SANDBOX="$OPTARG" ;;
+    n) MAXCHARS="$OPTARG" ;;
+    s) SCHEMA="$OPTARG" ;;
+    q) QUIET=1 ;;
+    f) PROMPT_FILE="$OPTARG" ;;
+    N) RESEAU=1 ;;
+    t) TOURS="$OPTARG" ;;
+    h) sed -n '2,46p' "$0"; exit 0 ;;
+    *) echo "option inconnue" >&2; exit 2 ;;
+  esac
+done
+shift $((OPTIND-1))
+
+PROF="${ATELIER_PROFONDEUR:-0}"
+if [[ "$PROF" -ge "${ATELIER_PROFONDEUR_MAX:-2}" ]]; then
+  echo "claude-delegate : délégation en chaîne trop profonde ($PROF) — rien lancé." >&2
+  exit 2
+fi
+
+if [[ -n "$PROMPT_FILE" ]]; then
+  PROMPT="$(cat "$PROMPT_FILE")"
+elif [[ $# -gt 0 ]]; then
+  PROMPT="$*"
+elif [[ ! -t 0 ]]; then
+  PROMPT="$(cat)"
+else
+  echo "claude-delegate : aucun prompt fourni (-h pour l'aide)" >&2; exit 2
+fi
+[[ -n "$PROMPT" ]] || { echo "claude-delegate : prompt vide" >&2; exit 2; }
+
+[[ ${#DIRS[@]} -eq 0 ]] && DIRS=("$PWD")
+for d in "${DIRS[@]}"; do [[ -d "$d" ]] || { echo "claude-delegate : dossier introuvable : $d" >&2; exit 2; }; done
+case "$SANDBOX" in read-only|workspace-write|danger-full-access) ;; *) echo "claude-delegate : -S inconnu : $SANDBOX" >&2; exit 2 ;; esac
+
+Q="${CLAUDE_DELEGUE_QUOTA_DIR:-$HOME/.claude/quota}"   # autre dossier : tests seulement
+if [[ -z "${CLAUDE_IGNORER_QUOTA:-}" ]]; then
+  REFUS="$(python3 - "$Q" "${CLAUDE_DELEGUE_SEUIL:-90}" <<'PY'
+import json, os, sys, time
+q, seuil = sys.argv[1], float(sys.argv[2]); now = time.time()
+try:
+    d = json.load(open(os.path.join(q, "claude-delegue.json")))
+    if d.get("raz", 0) > now:
+        print(f"quota constaté jusqu'au {time.strftime('%a %d/%m à %H:%M', time.localtime(d['raz']))} (raz={int(d['raz'])})"); sys.exit()
+except Exception:
+    pass
+try:
+    s = json.load(open(os.path.join(q, "claude.json")))
+except Exception:
+    sys.exit()
+if now - s.get("ts", 0) > 6 * 3600:
+    sys.exit()
+for cle, raz in (("cinq_h", "cinq_h_raz"), ("sept_j", "sept_j_raz")):
+    v = s.get(cle)
+    if v is not None and v >= seuil and (s.get(raz) or now + 1) > now:
+        quand = time.strftime('%a %d/%m à %H:%M', time.localtime(s[raz])) if s.get(raz) else "?"
+        print(f"fenêtre {cle} à {v} % (seuil {seuil:g} %), remise à zéro {quand} (raz={s.get(raz)})"); sys.exit()
+PY
+)"
+  if [[ -n "$REFUS" ]]; then
+    echo "claude-delegate : quota Claude — $REFUS — rien lancé." >&2
+    exit 75
+  fi
+fi
+
+RUNDIR="$HOME/.claude/claude-runs"
+mkdir -p "$RUNDIR"
+STAMP="$(date +%Y%m%d-%H%M%S)-$$"
+FLUX="$RUNDIR/$STAMP.jsonl"
+LOG="$RUNDIR/$STAMP.json"
+printf '%s\n' "$PROMPT" > "$RUNDIR/$STAMP.prompt.md"
+printf '%s\n' "${MODEL:-defaut}" > "$RUNDIR/$STAMP.meta"
+
+# Lectures interdites quel que soit le mode (sauf danger-full-access).
+# Chemins propres à la machine (dossier personnel, etc.) : un par ligne dans ~/.claude/claude-delegue-interdits.txt,
+# fichier local hors dépôt (# pour commenter). Chaque chemin vaut pour les outils de lecture ET pour Bash.
+CHEMINS=("$HOME/.config" "$HOME/.ssh" "$HOME/.claude/.credentials.json" "$HOME/.claude.json" "$HOME/.claude/projects"
+  "$HOME/.codex" "$HOME/.codex-delegue" "$HOME/.gemini")
+if [[ -f "$HOME/.claude/claude-delegue-interdits.txt" ]]; then
+  while IFS= read -r l || [[ -n "$l" ]]; do
+    [[ -z "$l" || "$l" == \#* ]] && continue
+    CHEMINS+=("${l/#\~/$HOME}")
+  done < "$HOME/.claude/claude-delegue-interdits.txt"
+fi
+INTERDITS=()
+for c in "${CHEMINS[@]}"; do INTERDITS+=("Read(/$c)" "Read(/$c/**)"); done
+WEB=""
+[[ "$RESEAU" == 1 ]] && WEB=",WebSearch,WebFetch"
+
+ARGS=(-p --output-format stream-json --verbose --no-session-persistence --setting-sources "" --strict-mcp-config
+  --max-turns "$TOURS")
+for d in "${DIRS[@]:1}"; do ARGS+=(--add-dir "$d"); done
+[[ -n "$MODEL" ]] && ARGS+=(--model "$MODEL")
+[[ -n "$EFFORT" ]] && ARGS+=(--effort "$EFFORT")
+[[ -n "$SCHEMA" ]] && ARGS+=(--json-schema "$(cat "$SCHEMA")")
+case "$SANDBOX" in
+  read-only)
+    ARGS+=(--tools "Read,Grep,Glob$WEB" --permission-mode dontAsk --allowedTools "Read" "Grep" "Glob" ${WEB:+WebSearch WebFetch}
+      --disallowedTools "${INTERDITS[@]}") ;;
+  workspace-write)
+    ARGS+=(--tools "Read,Grep,Glob,Edit,Write,Bash$WEB" --permission-mode acceptEdits
+      --settings "$(python3 -c 'import json,sys
+print(json.dumps({"sandbox":{"enabled":True,"autoAllowBashIfSandboxed":True,"allowUnsandboxedCommands":False,"filesystem":{"denyRead":sys.argv[1:]}}}))' "${CHEMINS[@]}")"
+      --disallowedTools "${INTERDITS[@]}")
+    [[ "$RESEAU" == 1 ]] && ARGS+=(--allowedTools WebSearch WebFetch) ;;
+  danger-full-access)
+    ARGS+=(--permission-mode bypassPermissions) ;;
+esac
+
+DEBUT="$(date +%s)"
+set +e
+( cd "${DIRS[0]}" && printf '%s' "$PROMPT" | env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
+    ATELIER_PROFONDEUR=$((PROF + 1)) DISABLE_AUTOUPDATER=1 claude "${ARGS[@]}" ) > "$FLUX" 2> "$RUNDIR/$STAMP.stderr"
+RC=$?
+set -e
+FIN="$(date +%s)"
+
+python3 - "$FLUX" "$RUNDIR/$STAMP.stderr" "$LOG" "$Q/claude-delegue.json" "$RC" "$((FIN - DEBUT))" "$MAXCHARS" "$QUIET" <<'PY'
+import json, os, sys, time
+flux, err, log, quota, rc, duree, maxc, quiet = sys.argv[1:9]
+rc, duree, maxc, quiet = int(rc), int(duree), int(maxc), quiet == "1"
+texte_err = open(err, errors="replace").read() if os.path.exists(err) else ""
+res, session, modele, refus, limites, refusees = None, None, None, None, [], []
+for ligne in open(flux, errors="replace"):
+    try:
+        e = json.loads(ligne)
+    except Exception:
+        continue
+    t = e.get("type")
+    if t == "system" and e.get("subtype") == "init":
+        session, modele = e.get("session_id"), e.get("model")
+    elif t == "rate_limit_event":
+        info = e.get("rate_limit_info") or {}
+        limites.append(info)
+        if info.get("status") == "rejected":
+            refus = info
+    elif t == "result":
+        res = e
+reponse = (res or {}).get("result") or ""
+if res and res.get("structured_output") is not None:
+    reponse = json.dumps(res["structured_output"], ensure_ascii=False)
+refusees = (res or {}).get("permission_denials") or []
+u = (res or {}).get("usage") or {}
+if refus:
+    statut = "QUOTA"
+elif rc == 0 and res and not res.get("is_error") and res.get("subtype") == "success":
+    statut = "SUCCESS"
+else:
+    statut = "ERROR"
+json.dump({
+    "status": statut, "response": reponse, "conversation_id": session, "model": modele, "duration_seconds": duree,
+    "usage": {"input_tokens": u.get("input_tokens", 0), "cache_read_tokens": u.get("cache_read_input_tokens", 0),
+              "cache_write_tokens": u.get("cache_creation_input_tokens", 0), "output_tokens": u.get("output_tokens", 0)},
+    "tours": (res or {}).get("num_turns"), "refus_de_permission": refusees[:20],
+    "limites": limites[-3:], "fin": (res or {}).get("subtype"), "erreur": texte_err[-1500:] if statut == "ERROR" else "",
+}, open(log, "w"), ensure_ascii=False, indent=1)
+if statut == "QUOTA":
+    raz = int(refus.get("resetsAt") or 0) or int(time.time()) + 3600
+    os.makedirs(os.path.dirname(quota), exist_ok=True)
+    open(quota + ".tmp", "w").write(json.dumps({"raz": raz, "constate": int(time.time()), "info": refus}, indent=1))
+    os.replace(quota + ".tmp", quota)
+    print(f"claude-delegate : quota Claude atteint ({refus.get('rateLimitType')}), remise à zéro vers le "
+          f"{time.strftime('%a %d/%m à %H:%M', time.localtime(raz))} (raz={raz}). log={log}", file=sys.stderr)
+    sys.exit(75)
+if statut != "SUCCESS":
+    print(f"claude-delegate : échec (rc={rc}, fin={(res or {}).get('subtype')}). log={log}\n" + (reponse or texte_err[-2000:]), file=sys.stderr)
+    sys.exit(rc or 1)
+sortie = reponse if len(reponse) <= maxc else reponse[:maxc] + f"\n…[tronqué : {len(reponse)} caractères au total, voir {log}]"
+print(sortie.rstrip())
+if not quiet:
+    print(f"\n--- claude: status={statut} modèle={modele} tours={(res or {}).get('num_turns')} durée={duree}s "
+          f"tokens in={u.get('input_tokens')} (cache {u.get('cache_read_input_tokens')}) out={u.get('output_tokens')} "
+          f"refus={len(refusees)} log={log}")
+PY

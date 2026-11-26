@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""skills-modeles — interrupteur des skills de ce dépôt, par skill et par modèle (claude, codex, agy).
+
+  skills-modeles                              état de chaque skill dans chaque modèle
+  skills-modeles activer <skill|tous> [modèle ...]
+  skills-modeles retirer <skill|tous> [modèle ...]      (sans modèle : les trois)
+
+Activer pose un lien vers skills/<skill> de ce dépôt : une seule source, rien n'est copié. Retirer enlève ce lien.
+Un vrai dossier déjà présent (copie adaptée) n'est jamais effacé ni remplacé : il est rangé dans « skills-inactifs »,
+à côté du dossier des skills, et repris tel quel à la réactivation. Un lien qui mène ailleurs n'est pas touché.
+« tous » n'active pas un skill de délégation dans le modèle qu'il appelle (claude dans Claude, codex dans Codex, agy dans agy) ;
+le nommer explicitement le permet. Une session déjà ouverte garde sa liste : en ouvrir une nouvelle.
+"""
+import os, sys
+from pathlib import Path
+
+SOURCE = Path(os.path.realpath(__file__)).parent.parent / 'skills'
+MODELES = ('claude', 'codex', 'agy')
+SOI = {('claude', 'claude'), ('codex', 'codex'), ('agy', 'agy')}
+
+def cibles(modele):
+    h = Path.home()
+    return {'claude': [h / '.claude/skills'],
+            # Codex interactif et runs délégués ont chacun leur dossier ; celui qui n'existe pas est ignoré.
+            'codex': [d / 'skills' for d in (h / '.codex', h / '.codex-delegue') if d.is_dir()],
+            'agy': [h / '.gemini/config/skills'] if (h / '.gemini').is_dir() else []}[modele]
+
+def skills():
+    return sorted(d.name for d in SOURCE.iterdir() if (d / 'SKILL.md').is_file())
+
+def etat(dossier, nom):
+    """actif (lien d'ici), copie (vrai dossier), range, ailleurs (lien étranger), absent."""
+    p = dossier / nom
+    if p.is_symlink():
+        return 'actif' if os.path.realpath(p) == os.path.realpath(SOURCE / nom) else 'ailleurs'
+    if p.exists():
+        return 'copie'
+    return 'range' if (dossier.parent / 'skills-inactifs' / nom).is_dir() else 'absent'
+
+def activer(dossier, nom):
+    e, range_ = etat(dossier, nom), dossier.parent / 'skills-inactifs' / nom
+    if e in ('actif', 'copie'):
+        return 'déjà actif'
+    if e == 'ailleurs':
+        return 'REFUS : un lien vers un autre endroit porte ce nom'
+    dossier.mkdir(parents=True, exist_ok=True)
+    if e == 'range':
+        os.rename(range_, dossier / nom)
+        return 'copie reprise'
+    os.symlink(SOURCE / nom, dossier / nom)
+    return 'activé'
+
+def retirer(dossier, nom):
+    e, range_ = etat(dossier, nom), dossier.parent / 'skills-inactifs' / nom
+    if e in ('absent', 'range'):
+        return 'déjà retiré'
+    if e == 'ailleurs':
+        return 'REFUS : un lien vers un autre endroit porte ce nom'
+    if e == 'actif':
+        os.unlink(dossier / nom)
+        return 'retiré'
+    if range_.exists() or range_.is_symlink():
+        return f'REFUS : {range_} existe déjà, rien déplacé'
+    range_.parent.mkdir(parents=True, exist_ok=True)
+    os.rename(dossier / nom, range_)
+    return 'copie rangée'
+
+def court(p):
+    return str(p).replace(str(Path.home()), '~')
+
+def main(args):
+    if not SOURCE.is_dir():
+        print(f'Source introuvable : {SOURCE}. Cette commande se pose par un lien vers le dépôt, pas par une copie.', file=sys.stderr)
+        return 2
+    if not args or args == ['lister']:
+        for nom in skills():
+            for m in MODELES:
+                for d in cibles(m):
+                    e = etat(d, nom)
+                    print(f"{nom:26} {m:7} {({'actif': 'actif', 'copie': 'actif (copie)', 'range': 'retiré (copie rangée)', 'ailleurs': 'lien étranger'}).get(e, 'retiré'):22} {court(d)}")
+        return 0
+    if len(args) < 2 or args[0] not in ('activer', 'retirer'):
+        print(__doc__, file=sys.stderr)
+        return 2
+    action, nom, modeles = args[0], args[1], args[2:] or list(MODELES)
+    if nom != 'tous' and nom not in skills():
+        print(f"Skill inconnu : {nom} (connus : {', '.join(skills())})", file=sys.stderr)
+        return 2
+    if any(m not in MODELES for m in modeles):
+        print(f"Modèle inconnu (connus : {', '.join(MODELES)})", file=sys.stderr)
+        return 2
+    code = 0
+    for n in skills() if nom == 'tous' else [nom]:
+        for m in modeles:
+            for d in cibles(m):
+                if action == 'activer' and nom == 'tous' and (n, m) in SOI:
+                    r = 'laissé de côté (délégation à soi-même)'
+                else:
+                    r = (activer if action == 'activer' else retirer)(d, n)
+                if r.startswith('REFUS'):
+                    code = 1
+                print(f'{n:26} {m:7} {r:40} {court(d)}')
+    return code
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

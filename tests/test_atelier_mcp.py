@@ -1,0 +1,171 @@
+"""Tests d'atelier-mcp sans modèle : faux délégués, dossier de tâches temporaire."""
+import json, os, subprocess, tempfile, time, unittest
+from pathlib import Path
+
+OUTIL = Path(__file__).resolve().parent.parent / 'bin' / 'atelier-mcp'
+FAUX = '''#!/bin/sh
+C="$(cat "$(echo "$@" | sed 's/.*-f //; s/ .*//')")"
+case "$C" in *QUOTA*) echo "quota atteint" >&2; exit 75;; esac
+case "$C" in *DORT*) sleep 30;; esac
+echo "nom=$(basename "$0") prof=$ATELIER_PROFONDEUR cle=${ANTHROPIC_API_KEY:-aucune} pwd=$(pwd -P)"
+echo "args=$*"
+echo "consigne=$(cat "$(echo "$@" | sed 's/.*-f //; s/ .*//')")"
+'''
+
+class Atelier(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory(); r = Path(os.path.realpath(self.t.name))
+        self.bin, self.taches, self.projet = r / 'bin', r / 'taches', r / 'projets' / 'p1'
+        self.bin.mkdir(); self.projet.mkdir(parents=True)
+        (r / 'projets' / 'secret').mkdir(); self.interdits = r / 'interdits.txt'
+        self.interdits.write_text(f"# test\n{r / 'projets' / 'secret'}\n")
+        self.parent = r / 'projets'
+        self.repart, self.quota = r / 'atelier' / 'repartition.json', r / 'quota'; self.quota.mkdir()
+        for n in ('claude-delegate', 'codex-delegate', 'agy-delegate'):
+            f = self.bin / n; f.write_text(FAUX); f.chmod(0o755)
+    def tearDown(self):
+        for t in self.taches.glob('*/meta.json'):
+            m = json.loads(t.read_text())
+            try: os.killpg(m['pid'], 9)
+            except OSError: pass
+        self.t.cleanup()
+
+    def session(self, *msgs, **env):
+        e = dict(os.environ, ATELIER_BIN=str(self.bin), ATELIER_TACHES=str(self.taches), ATELIER_INTERDITS=str(self.interdits),
+                 ATELIER_REPARTITION=str(self.repart), ATELIER_QUOTA_DIR=str(self.quota),
+                 ANTHROPIC_API_KEY='cle-de-test', **env)
+        e.pop('ATELIER_PROFONDEUR', None); e.update(env)
+        entree = [{'jsonrpc': '2.0', 'id': 0, 'method': 'initialize', 'params': {'protocolVersion': '2025-06-18'}},
+                  {'jsonrpc': '2.0', 'method': 'notifications/initialized'}]
+        entree += [{'jsonrpc': '2.0', 'id': i + 1, **m} for i, m in enumerate(msgs)]
+        r = subprocess.run([str(OUTIL)], input='\n'.join(json.dumps(m) for m in entree) + '\n', capture_output=True, text=True, env=e, timeout=120)
+        reps = [json.loads(l) for l in r.stdout.splitlines()]
+        self.assertEqual(reps[0]['result']['serverInfo']['name'], 'atelier')
+        self.assertEqual(len(reps), len(msgs) + 1, 'une réponse par requête, aucune pour la notification')
+        return reps[1:]
+    def appel(self, nom, **args):
+        return {'method': 'tools/call', 'params': {'name': nom, 'arguments': args}}
+    def texte(self, rep):
+        return rep['result']['content'][0]['text'], rep['result'].get('isError', False)
+    def lancer(self, **a):
+        t, err = self.texte(self.session(self.appel('deleguer', **a))[0])
+        self.assertFalse(err, t); return json.loads(t)['id']
+    def suivre(self, tid, att=20):
+        t, err = self.texte(self.session(self.appel('suivre', id=tid, attendre_secondes=att))[0])
+        return json.loads(t)
+
+    def test_outils(self):
+        r = self.session({'method': 'tools/list'})[0]
+        self.assertEqual({o['name'] for o in r['result']['tools']}, {'deleguer', 'choisir', 'suivre', 'lister', 'annuler', 'quotas'})
+
+    def test_claude_lecture(self):
+        s = self.suivre(self.lancer(fournisseur='claude', consigne='Relis ce projet et dis-moi tout.', dossier=str(self.projet)))
+        self.assertEqual(s['etat'], 'terminee'); r = s['reponse']
+        self.assertIn('nom=claude-delegate prof=1 cle=aucune', r)
+        self.assertIn(f'pwd={self.projet}', r); self.assertIn('-S read-only', r); self.assertIn(f'-d {self.projet}', r)
+
+    def test_codex_ecriture_et_options(self):
+        s = self.suivre(self.lancer(fournisseur='codex', consigne='Écris les tests manquants.', dossier=str(self.projet),
+                                    mode='ecriture', modele='gpt-x', effort='low', web=True))
+        for x in ('nom=codex-delegate', '-S workspace-write', '-m gpt-x', '-e low', '-N'): self.assertIn(x, s['reponse'])
+
+    def test_agy_avertit(self):
+        t, _ = self.texte(self.session(self.appel('deleguer', fournisseur='agy', consigne='Explore le dossier.', dossier=str(self.projet)))[0])
+        d = json.loads(t); self.assertIn('pas de bac à sable', d['avertissement'])
+        s = self.suivre(d['id']); self.assertIn('ne modifie, ne crée et ne supprime aucun fichier', s['reponse'])
+        self.assertNotIn('-S ', s['reponse'])
+
+    def test_refus_dossiers(self):
+        c = 'Une consigne assez longue.'
+        cas = [('claude', 'relatif/x'), ('claude', '/'), ('claude', str(Path.home())), ('claude', str(self.projet / 'absent')),
+               ('claude', str(self.parent / 'secret')), ('codex', str(self.parent)), ('agy', str(self.parent)),
+               ('claude', str(Path.home() / '.ssh'))]
+        reps = self.session(*[self.appel('deleguer', fournisseur=f, consigne=c, dossier=d) for f, d in cas])
+        for (f, d), r in zip(cas, reps):
+            self.assertTrue(self.texte(r)[1], f'{f} {d} aurait dû être refusé')
+        # claude bloque lui-même les chemins interdits : le dossier parent lui est permis
+        self.lancer(fournisseur='claude', consigne=c, dossier=str(self.parent))
+        self.assertFalse(list(self.taches.glob('*/meta.json'))[1:], 'une seule tâche lancée')
+
+    def test_refus_divers(self):
+        reps = self.session(self.appel('deleguer', fournisseur='gemini', consigne='Une consigne longue.', dossier=str(self.projet)),
+                            self.appel('deleguer', fournisseur='claude', consigne='court', dossier=str(self.projet)),
+                            self.appel('deleguer', fournisseur='claude', consigne='Une consigne longue.', dossier=str(self.projet), mode='tout'),
+                            self.appel('suivre', id='../x'), self.appel('inexistant'))
+        for r in reps[:4]: self.assertTrue(self.texte(r)[1])
+        self.assertIn('error', reps[4])
+        t, err = self.texte(self.session(self.appel('deleguer', fournisseur='claude', consigne='Une consigne longue.', dossier=str(self.projet)),
+                                         ATELIER_PROFONDEUR='2')[0])
+        self.assertTrue(err); self.assertIn('trop profonde', t)
+
+    def test_quota(self):
+        s = self.suivre(self.lancer(fournisseur='codex', consigne='QUOTA simulé, consigne longue.', dossier=str(self.projet)))
+        self.assertEqual(s['code'], 75); self.assertEqual(s['etat'], 'quota'); self.assertIn('quota atteint', s['erreurs'])
+
+    def test_plafond_et_annulation(self):
+        a = self.lancer(fournisseur='claude', consigne='DORT longtemps, consigne.', dossier=str(self.projet))
+        b = self.lancer(fournisseur='codex', consigne='DORT longtemps, consigne.', dossier=str(self.projet))
+        t, err = self.texte(self.session(self.appel('deleguer', fournisseur='agy', consigne='Une troisième consigne.', dossier=str(self.projet)))[0])
+        self.assertTrue(err); self.assertIn('plafond 2', t)
+        self.assertEqual(self.suivre(a, 0)['etat'], 'en_cours')
+        for x in (a, b):
+            t, err = self.texte(self.session(self.appel('annuler', id=x))[0]); self.assertFalse(err, t)
+        time.sleep(1)
+        self.assertEqual({self.suivre(a, 0)['etat'], self.suivre(b, 0)['etat']}, {'annulee'})
+        l = json.loads(self.texte(self.session(self.appel('lister'))[0])[0]); self.assertEqual(len(l), 2)
+
+    # ---- étape 3 : répartition par rôle ----
+    def choix(self, **a):
+        t, err = self.texte(self.session(self.appel('choisir', **a))[0])
+        return (t if err else json.loads(t)), err
+    def bloquer(self, nom, cle=None, dans=3600):
+        v = {'raz': int(time.time()) + dans}
+        (self.quota / f'{nom}.json').write_text(json.dumps(v if cle is None else {cle: v}))
+
+    def test_repartition_creee_et_listee(self):
+        r, err = self.choix()
+        self.assertFalse(err); self.assertTrue(self.repart.is_file())
+        self.assertEqual(r['roles']['code']['ordre'][0], 'codex'); self.assertEqual(r['roles']['cadrage']['ordre'][0], 'claude (opus)')
+
+    def test_premier_choix_et_auteur(self):
+        self.assertEqual(self.choix(role='code')[0]['fournisseur'], 'codex')
+        c = self.choix(role='revue', auteur='claude')[0]
+        self.assertEqual(c['fournisseur'], 'codex'); self.assertIn("c'est l'auteur", c['pourquoi'][0])
+        t, err = self.choix(role='inconnu'); self.assertTrue(err); self.assertIn('rôle inconnu', t)
+
+    def test_quota_bloque_repli_sur_accord(self):
+        self.bloquer('claude-delegue')
+        t, err = self.choix(role='cadrage'); self.assertTrue(err)
+        self.assertIn('Remplaçant disponible : codex', t); self.assertIn('accepter_repli', t)
+        self.assertEqual(self.choix(role='cadrage', accepter_repli=True)[0]['fournisseur'], 'codex')
+        self.bloquer('codex', 'defaut')
+        self.assertEqual(self.choix(role='cadrage', accepter_repli=True)[0]['fournisseur'], 'agy')
+        self.bloquer('agy', 'gemini-3.8-flash-high')
+        t, err = self.choix(role='cadrage', accepter_repli=True); self.assertTrue(err); self.assertIn('Aucun fournisseur', t)
+        self.bloquer('claude-delegue', dans=-10)
+        self.assertEqual(self.choix(role='cadrage')[0]['fournisseur'], 'claude', 'quota passé : de nouveau disponible')
+
+    def test_releve_claude_frais_ou_perime(self):
+        n = int(time.time())
+        (self.quota / 'claude.json').write_text(json.dumps({'ts': n, 'cinq_h': 95, 'cinq_h_raz': n + 600, 'sept_j': 10}))
+        t, err = self.choix(role='simple'); self.assertTrue(err); self.assertIn('cinq_h à 95', t)
+        (self.quota / 'claude.json').write_text(json.dumps({'ts': n - 30000, 'cinq_h': 95, 'cinq_h_raz': n + 600}))
+        self.assertEqual(self.choix(role='simple')[0]['fournisseur'], 'claude')
+
+    def test_deleguer_par_role(self):
+        s = self.suivre(self.lancer(role='simple', consigne='Une petite question simple.', dossier=str(self.projet)))
+        self.assertIn('nom=claude-delegate', s['reponse']); self.assertIn('-m haiku', s['reponse'])
+        s = self.suivre(self.lancer(role='code', modele='gpt-x', consigne='Corrige le bogue décrit.', dossier=str(self.projet)))
+        self.assertIn('nom=codex-delegate', s['reponse']); self.assertIn('-m gpt-x', s['reponse'], 'le modèle explicite prime')
+        s = self.suivre(self.lancer(fournisseur='agy', role='code', consigne='Le fournisseur explicite prime.', dossier=str(self.projet)))
+        self.assertIn('nom=agy-delegate', s['reponse'])
+        self.bloquer('codex', 'defaut')
+        t, err = self.texte(self.session(self.appel('deleguer', role='code', consigne='Corrige le bogue.', dossier=str(self.projet)))[0])
+        self.assertTrue(err); self.assertIn('claude (sonnet)', t)
+
+    def test_repartition_invalide(self):
+        self.repart.parent.mkdir(parents=True, exist_ok=True); self.repart.write_text('{"roles": {"code": {"ordre": [{"fournisseur": "gemini"}]}}}')
+        t, err = self.choix(role='code'); self.assertTrue(err); self.assertIn('invalide', t)
+
+if __name__ == '__main__':
+    unittest.main()

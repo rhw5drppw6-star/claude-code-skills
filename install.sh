@@ -60,7 +60,10 @@ done
 
 echo "Scripts → $BIN/"
 for f in "$SOURCE"/bin/*; do
+  # skills-modeles pointe vers les skills de ce dépôt, atelier-mcp est lancé par les applications : toujours un lien.
+  MEMO=$LIEN; case "$(basename "$f")" in skills-modeles|atelier-mcp) LIEN=1 ;; esac
   poser "$f" "$BIN/$(basename "$f")" "$(basename "$f")"
+  LIEN=$MEMO
 done
 
 echo "Hooks → $CIBLE/hooks/"
