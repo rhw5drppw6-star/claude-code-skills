@@ -114,6 +114,32 @@ class Atelier(unittest.TestCase):
         self.assertEqual({self.suivre(a, 0)['etat'], self.suivre(b, 0)['etat']}, {'annulee'})
         l = json.loads(self.texte(self.session(self.appel('lister'))[0])[0]); self.assertEqual(len(l), 2)
 
+    # ---- revue de sécurité du 2026-11-26 ----
+    def test_ecriture_refusee_dans_les_zones_protegees(self):
+        c = 'Une consigne assez longue.'
+        cas = [('claude', str(Path.home() / '.local' / 'bin'), 'ecriture'), ('codex', str(Path.home() / '.claude'), 'ecriture'),
+               ('claude', str(self.bin), 'ecriture'), ('claude', str(self.bin.parent), 'ecriture'), ('claude', str(self.taches.parent), 'ecriture'),
+               ('agy', str(Path.home() / '.claude'), 'lecture')]
+        self.taches.mkdir(parents=True, exist_ok=True)
+        cas = [x for x in cas if Path(x[1]).is_dir()]
+        reps = self.session(*[self.appel('deleguer', fournisseur=f, consigne=c, dossier=d, mode=m) for f, d, m in cas])
+        for (f, d, m), r in zip(cas, reps):
+            t, err = self.texte(r); self.assertTrue(err, f'{f} {m} {d} aurait dû être refusé'); self.assertRegex(t, 'zone protégée|chemin interdit|dossier interdit')
+        self.lancer(fournisseur='claude', consigne=c, dossier=str(self.projet), mode='ecriture')
+
+    def test_sortie_en_lien_symbolique_jamais_lue(self):
+        secret = self.projet / 'secret.txt'; secret.write_text('SECRET-NE-DOIT-PAS-SORTIR')
+        tid = self.lancer(fournisseur='claude', consigne='Une consigne assez longue.', dossier=str(self.projet))
+        self.suivre(tid)
+        s = self.taches / tid / 'sortie.txt'; s.unlink(); s.symlink_to(secret)
+        self.assertNotIn('SECRET', self.suivre(tid, 0)['reponse'])
+
+    def test_plafond_quotidien(self):
+        for _ in range(2): self.suivre(self.lancer(fournisseur='claude', consigne='Une consigne assez longue.', dossier=str(self.projet)))
+        t, err = self.texte(self.session(self.appel('deleguer', fournisseur='claude', consigne='Une consigne assez longue.',
+                                                    dossier=str(self.projet)), ATELIER_MAX_JOUR='2')[0])
+        self.assertTrue(err); self.assertIn('24 h', t)
+
     # ---- étape 3 : répartition par rôle ----
     def choix(self, **a):
         t, err = self.texte(self.session(self.appel('choisir', **a))[0])

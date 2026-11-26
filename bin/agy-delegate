@@ -25,6 +25,7 @@
 # aussitôt en 75 sans appeler agy (AGY_IGNORER_QUOTA=1 pour forcer). Reprise :
 # planifier-reprise --quand <heure> --commande "<même commande>".
 set -euo pipefail
+umask 077   # archives (consignes, réponses) lisibles par le seul porteur
 
 MODEL="${AGY_MODEL:-gemini-3.8-flash-high}"
 EFFORT="high"
@@ -67,7 +68,7 @@ fi
 
 QUOTA="$HOME/.claude/quota/agy.json"
 if [[ -z "${AGY_IGNORER_QUOTA:-}" && -f "$QUOTA" ]]; then
-  RAZ="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get(sys.argv[2],{}).get("raz",0)))' "$QUOTA" "$MODEL" 2>/dev/null || echo 0)"
+  RAZ="$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get(sys.argv[2],{}).get("raz",0)))' "$QUOTA" "$MODEL" 2>/dev/null || echo 0)"
   if [[ "$RAZ" -gt "$(date +%s)" ]]; then
     echo "agy-delegate : quota agy épuisé pour $MODEL jusqu'au $(date -r "$RAZ" '+%a %d/%m à %H:%M') (raz=$RAZ) — rien lancé." >&2
     exit 75
@@ -95,7 +96,7 @@ RC=$?
 set -e
 
 # Quota atteint : noter l'heure de remise à zéro et sortir en 75.
-RAZ="$(python3 - "$LOG" "$RUNDIR/$STAMP.stderr" "$QUOTA" "$MODEL" <<'PY'
+RAZ="$(python3 -I - "$LOG" "$RUNDIR/$STAMP.stderr" "$QUOTA" "$MODEL" <<'PY'
 import json, os, re, sys, time
 log, err, quota, modele = sys.argv[1:5]
 texte = "".join(open(f, errors="replace").read() for f in (log, err) if os.path.exists(f))
@@ -123,7 +124,7 @@ if [[ $RC -ne 0 || ! -s "$LOG" ]]; then
 fi
 
 # Extraction compacte (python3 est toujours présent sur macOS).
-python3 - "$LOG" "$MAXCHARS" "$QUIET" <<'PY'
+python3 -I - "$LOG" "$MAXCHARS" "$QUIET" <<'PY'
 import json, sys, os
 log, maxc, quiet = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1"
 raw = open(log, encoding="utf-8", errors="replace").read()

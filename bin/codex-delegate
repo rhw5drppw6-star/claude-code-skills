@@ -39,6 +39,7 @@
 # la connexion ChatGPT (auth.json en lien symbolique). Constaté : avec ~/.codex, un run voyait cua_repl et
 # Roblox_Studio même avec les -c de désactivation ; avec ~/.codex-delegue, plus aucun des deux.
 set -euo pipefail
+umask 077   # archives (consignes, réponses) lisibles par le seul porteur
 
 HOME_DELEGUE="${CODEX_DELEGUE_HOME:-$HOME/.codex-delegue}"
 if [[ ! -f "$HOME_DELEGUE/config.toml" ]]; then
@@ -103,7 +104,7 @@ CLE_QUOTA="${MODEL:-defaut}"
 
 QUOTA="$HOME/.claude/quota/codex.json"
 if [[ -z "${CODEX_IGNORER_QUOTA:-}" && -f "$QUOTA" ]]; then
-  RAZ="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get(sys.argv[2],{}).get("raz",0)))' "$QUOTA" "$CLE_QUOTA" 2>/dev/null || echo 0)"
+  RAZ="$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get(sys.argv[2],{}).get("raz",0)))' "$QUOTA" "$CLE_QUOTA" 2>/dev/null || echo 0)"
   if [[ "$RAZ" -gt "$(date +%s)" ]]; then
     echo "codex-delegate : quota Codex épuisé pour $CLE_QUOTA jusqu'au $(date -r "$RAZ" '+%a %d/%m à %H:%M') (raz=$RAZ) — rien lancé." >&2
     exit 75
@@ -148,7 +149,7 @@ FIN="$(date +%s)"
 
 # Lecture du flux : réponse finale, jetons, erreur ; quota noté si atteint. Un résumé au format
 # d'agy-runs (.json) est écrit à côté, pour que budget-tokens et le Poste le lisent comme les autres.
-python3 - "$FLUX" "$RUNDIR/$STAMP.stderr" "$LOG" "$QUOTA" "$CLE_QUOTA" "$RC" "$((FIN - DEBUT))" "$MAXCHARS" "$QUIET" <<'PY'
+python3 -I - "$FLUX" "$RUNDIR/$STAMP.stderr" "$LOG" "$QUOTA" "$CLE_QUOTA" "$RC" "$((FIN - DEBUT))" "$MAXCHARS" "$QUIET" <<'PY'
 import json, os, re, sys, time
 flux, err, log, quota, modele, rc, duree, maxc, quiet = sys.argv[1:10]
 rc, duree, maxc, quiet = int(rc), int(duree), int(maxc), quiet == "1"

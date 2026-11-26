@@ -4,7 +4,7 @@
 # Filet de sécurité : à 98 % d'une fenêtre, pose une reprise automatique de la session
 # à l'heure de remise à zéro (planifier-reprise ; clé unique par fenêtre, jamais doublée).
 
-python3 -c '
+python3 -I -c '
 import json, os, sys, time, subprocess, shutil
 d = json.load(sys.stdin)
 Q = os.path.expanduser("~/.claude/quota"); os.makedirs(Q, exist_ok=True)

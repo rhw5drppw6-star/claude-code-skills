@@ -19,7 +19,7 @@ Tâches : ~/.claude/atelier-taches/<id>/ (meta.json, consigne.md, sortie.txt, er
 
 Usage : enregistré comme serveur MCP stdio (commande : chemin de ce fichier, sans argument).
 """
-import json, os, signal, subprocess, sys, time, uuid
+import fcntl, json, os, re, signal, subprocess, sys, time, uuid
 from pathlib import Path
 
 VERSION = "1.0.0"
@@ -30,7 +30,11 @@ os.environ["PATH"] = os.pathsep.join([str(BIN), "/opt/homebrew/bin", "/usr/local
 PROF = int(os.environ.get("ATELIER_PROFONDEUR", "0") or 0)
 PROF_MAX = int(os.environ.get("ATELIER_PROFONDEUR_MAX", "2"))
 MAX_PARALLELE = int(os.environ.get("ATELIER_MAX_PARALLELE", "2"))
+MAX_JOUR = int(os.environ.get("ATELIER_MAX_JOUR", "30"))
 DELEGUES = {"claude": "claude-delegate", "codex": "codex-delegate", "agy": "agy-delegate"}
+ID_TACHE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
+MODELE_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def chemins_interdits():
@@ -53,7 +57,21 @@ def sous(p, parent):
         return False
 
 
-def verifier_dossier(d, fournisseur):
+def zones_protegees():
+    """Ce qu'un délégué ne doit jamais pouvoir modifier : tout ce qui s'exécute ensuite hors bac à sable (outils, hooks,
+    réglages, tâches du connecteur). Revue de sécurité du 2026-11-26 : `dossier=~/.local/bin, mode=ecriture` permettait de
+    remplacer codex-delegate."""
+    z = [HOME / p for p in (".local", ".claude", ".codex", ".codex-delegue", ".gemini", ".config", ".ssh", "Library", "bin")]
+    z.append(TACHES)
+    for exe in list(DELEGUES.values()) + ["budget-tokens", "planifier-reprise", "skills-modeles"]:
+        cible = BIN / exe
+        if cible.exists():
+            z.append(Path(os.path.realpath(cible)).parent)
+    z.append(Path(os.path.realpath(__file__)).parent.parent)   # tout le dépôt des outils (bin, skills, hooks)
+    return [Path(os.path.realpath(p)) for p in z]
+
+
+def verifier_dossier(d, fournisseur, mode="lecture"):
     if not d or not os.path.isabs(d):
         return None, "dossier : chemin absolu obligatoire"
     p = Path(os.path.realpath(d))
@@ -67,24 +85,43 @@ def verifier_dossier(d, fournisseur):
         # claude-delegate bloque ces chemins lui-même ; codex et agy ne les connaissent pas : on refuse le dossier parent.
         if fournisseur != "claude" and sous(i, p):
             return None, f"dossier refusé pour {fournisseur} : il contient un chemin interdit ({i}). Donne un sous-dossier plus précis."
+    # Écriture (et agy, qui n'a pas de bac à sable) : ni dans une zone protégée, ni dans un dossier qui en contient une.
+    if mode == "ecriture" or fournisseur == "agy":
+        for z in zones_protegees():
+            if sous(p, z) or sous(z, p):
+                return None, (f"dossier refusé en écriture{' (agy n’a pas de bac à sable)' if fournisseur == 'agy' else ''} : "
+                              f"{p} touche une zone protégée ({z}). Donne le dossier précis du projet.")
     return p, None
+
+
+def lire_sans_lien(f, defaut=""):
+    """Lit un fichier de tâche sans suivre de lien symbolique (un délégué ne doit pas faire lire un secret par ce biais)."""
+    try:
+        fd = os.open(f, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return defaut
+    with os.fdopen(fd, "r", errors="replace") as h:
+        return h.read()
 
 
 # ---------- tâches ----------
 
 def lire_tache(dossier):
+    if dossier.is_symlink():
+        return None
     try:
-        meta = json.loads((dossier / "meta.json").read_text())
+        meta = json.loads(lire_sans_lien(dossier / "meta.json", "x"))
     except Exception:
         return None
     code = None
-    if (dossier / "code").exists():
+    texte_code = lire_sans_lien(dossier / "code", None)
+    if texte_code is not None:
         try:
-            code = int((dossier / "code").read_text().strip() or "1")
+            code = int(texte_code.strip() or "1")
         except ValueError:
             code = 1
     vivant = False
-    if code is None and meta.get("pid"):
+    if code is None and meta.get("pid") and time.time() - meta.get("debut", 0) < 6 * 3600:
         try:
             os.kill(meta["pid"], 0)
             vivant = True
@@ -97,7 +134,7 @@ def lire_tache(dossier):
     meta["etat"], meta["code"] = etat, code
     meta["duree_s"] = int((meta.get("fin") or (time.time() if etat == "en_cours" else (dossier / "meta.json").stat().st_mtime)) - meta["debut"])
     if code is not None and not meta.get("fin"):
-        meta["fin"] = (dossier / "code").stat().st_mtime
+        meta["fin"] = os.lstat(dossier / "code").st_mtime
         meta["duree_s"] = int(meta["fin"] - meta["debut"])
     return meta
 
@@ -130,12 +167,26 @@ def deleguer(a):
         return erreur("consigne : écris une consigne complète (l'autre IA ne voit rien de ta conversation)")
     if PROF >= PROF_MAX:
         return erreur(f"délégation en chaîne trop profonde ({PROF}) : fais-le toi-même")
-    dossier, e = verifier_dossier(a.get("dossier"), f)
-    if e:
-        return erreur(e)
     mode = a.get("mode", "lecture")
     if mode not in ("lecture", "ecriture"):
         return erreur("mode : lecture ou ecriture")
+    if a.get("effort") and a["effort"] not in EFFORTS:
+        return erreur("effort : " + ", ".join(EFFORTS))
+    if a.get("modele") and not MODELE_OK.match(str(a["modele"])):
+        return erreur("modele : nom simple attendu (lettres, chiffres, . _ : -)")
+    TACHES.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(TACHES / ".verrou", "a") as v:
+        fcntl.flock(v, fcntl.LOCK_EX)   # deux lancements simultanés ne franchissent pas ensemble les plafonds
+        return _deleguer(a, f, mode, consigne, choix)
+
+
+def _deleguer(a, f, mode, consigne, choix):
+    dossier, e = verifier_dossier(a.get("dossier"), f, mode)
+    if e:
+        return erreur(e)
+    jour = [t for t in taches() if time.time() - t.get("debut", 0) < 86400]
+    if len(jour) >= MAX_JOUR:
+        return erreur(f"plafond de {MAX_JOUR} délégations sur 24 h atteint (ATELIER_MAX_JOUR) : demande au porteur avant d'en lancer d'autres.")
     en_cours = [t for t in taches() if t["etat"] == "en_cours"]
     if len(en_cours) >= MAX_PARALLELE:
         return erreur(f"déjà {len(en_cours)} tâches en cours (plafond {MAX_PARALLELE}) : "
@@ -320,7 +371,7 @@ def choisir(a):
 def suivre(a):
     tid = str(a.get("id", ""))
     d = TACHES / tid
-    if not tid or "/" in tid or not d.is_dir():
+    if not ID_TACHE.match(tid) or not d.is_dir():
         return erreur(f"tâche inconnue : {tid}")
     fin = time.time() + max(0, min(int(a.get("attendre_secondes", 0) or 0), 50))
     while True:
@@ -330,8 +381,8 @@ def suivre(a):
         time.sleep(2)
     r = {k: m.get(k) for k in ("id", "etat", "fournisseur", "modele", "mode", "dossier", "titre", "duree_s", "code", "avertissement")}
     if m["etat"] != "en_cours":
-        sortie = (d / "sortie.txt").read_text(errors="replace") if (d / "sortie.txt").exists() else ""
-        err = (d / "erreurs.txt").read_text(errors="replace") if (d / "erreurs.txt").exists() else ""
+        sortie = lire_sans_lien(d / "sortie.txt")
+        err = lire_sans_lien(d / "erreurs.txt")
         maxc = int(a.get("max_caracteres", 6000) or 6000)
         r["reponse"] = sortie if len(sortie) <= maxc else sortie[:maxc] + f"\n…[tronqué : {len(sortie)} caractères, voir {d}/sortie.txt]"
         if m["etat"] != "terminee":
@@ -352,7 +403,7 @@ def lister(a):
 def annuler(a):
     tid = str(a.get("id", ""))
     d = TACHES / tid
-    m = lire_tache(d) if tid and "/" not in tid and d.is_dir() else None
+    m = lire_tache(d) if ID_TACHE.match(tid) and d.is_dir() else None
     if not m:
         return erreur(f"tâche inconnue : {tid}")
     if m["etat"] != "en_cours":
@@ -361,7 +412,7 @@ def annuler(a):
         os.killpg(m["pid"], signal.SIGTERM)
     except OSError as e:
         return erreur(f"annulation impossible : {e}")
-    meta = json.loads((d / "meta.json").read_text()); meta["annulee"] = True
+    meta = json.loads(lire_sans_lien(d / "meta.json", "{}")); meta["annulee"] = True
     (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1))
     return texte_ok({"id": tid, "etat": "annulee"})
 

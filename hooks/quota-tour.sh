@@ -4,7 +4,7 @@
 # Un relevé de plus de 15 min n'est pas « du moment » (barre d'état absente, p. ex. dans l'app de bureau) :
 # le recopier ferait croire à des tours gratuits. On n'écrit alors rien.
 cat >/dev/null
-python3 -c '
+python3 -I -c '
 import json, os, time
 Q = os.path.expanduser("~/.claude/quota")
 try: s = json.load(open(os.path.join(Q, "claude.json")))

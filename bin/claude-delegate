@@ -44,6 +44,7 @@
 # Profondeur : ATELIER_PROFONDEUR compte les délégations en chaîne (Claude → Codex → Claude…). Au-delà de
 # ATELIER_PROFONDEUR_MAX (défaut 2), refus : évite les boucles qui videraient les quotas.
 set -euo pipefail
+umask 077   # archives (consignes, réponses) lisibles par le seul porteur
 
 MODEL="${CLAUDE_DELEGUE_MODEL:-}"
 EFFORT=""
@@ -80,6 +81,30 @@ if [[ "$PROF" -ge "${ATELIER_PROFONDEUR_MAX:-2}" ]]; then
   exit 2
 fi
 
+# Lectures interdites quel que soit le mode (sauf danger-full-access).
+# Chemins propres à la machine (dossier personnel, etc.) : un par ligne dans ~/.claude/claude-delegue-interdits.txt,
+# fichier local hors dépôt (# pour commenter). Chaque chemin vaut pour les outils de lecture ET pour Bash.
+CHEMINS=("$HOME/.config" "$HOME/.ssh" "$HOME/.claude/.credentials.json" "$HOME/.claude.json" "$HOME/.claude/projects"
+  "$HOME/.codex" "$HOME/.codex-delegue" "$HOME/.gemini")
+if [[ -f "$HOME/.claude/claude-delegue-interdits.txt" ]]; then
+  while IFS= read -r l || [[ -n "$l" ]]; do
+    [[ -z "$l" || "$l" == \#* ]] && continue
+    CHEMINS+=("${l/#\~/$HOME}")
+  done < "$HOME/.claude/claude-delegue-interdits.txt"
+fi
+# -f et -s ne lisent jamais un chemin interdit (revue de sécurité du 2026-11-26 : `-f ~/.ssh/id_…` partait comme consigne).
+interdit() {
+  python3 -I -c 'import os,sys
+p=os.path.realpath(sys.argv[1]); h=os.path.realpath(os.path.expanduser("~"))
+for c in sys.argv[2:]:
+    c=os.path.realpath(c)
+    if p==c or p.startswith(c.rstrip("/")+"/"): sys.exit(0)
+sys.exit(1)' "$1" "${CHEMINS[@]}"
+}
+for f in "$PROMPT_FILE" "$SCHEMA"; do
+  [[ -n "$f" ]] && interdit "$f" && { echo "claude-delegate : fichier refusé (chemin interdit) : $f" >&2; exit 2; }
+done
+
 if [[ -n "$PROMPT_FILE" ]]; then
   PROMPT="$(cat "$PROMPT_FILE")"
 elif [[ $# -gt 0 ]]; then
@@ -93,11 +118,34 @@ fi
 
 [[ ${#DIRS[@]} -eq 0 ]] && DIRS=("$PWD")
 for d in "${DIRS[@]}"; do [[ -d "$d" ]] || { echo "claude-delegate : dossier introuvable : $d" >&2; exit 2; }; done
+# Dossiers de travail : ni la racine, ni le dossier personnel entier, ni un chemin interdit ; en écriture, ni ce qui
+# s'exécute ensuite hors bac à sable (outils, hooks, réglages). Revue de sécurité du 2026-11-26.
+if [[ "$SANDBOX" != danger-full-access ]]; then
+  for d in "${DIRS[@]}"; do
+    python3 -I -c 'import os,sys
+d=os.path.realpath(sys.argv[1]); h=os.path.realpath(os.path.expanduser("~")); ecr=sys.argv[2]=="workspace-write"
+def sous(p,c): c=os.path.realpath(c); return p==c or p.startswith(c.rstrip("/")+"/")
+if d in ("/",h) or d.count("/")<2: sys.exit("dossier trop large : "+d)
+for c in sys.argv[3:]:
+    if sous(d,c): sys.exit("dossier interdit : "+d)
+if ecr:
+    for z in [".local",".claude",".codex",".codex-delegue",".gemini",".config",".ssh","Library","bin"]:
+        z=os.path.join(h,z)
+        if sous(d,z) or sous(z,d): sys.exit("dossier refusé en écriture (zone protégée "+z+") : "+d)
+    # Dépôts des outils liés dans ~/.local/bin (claude-skills…) : les modifier changerait ce qui tourne hors bac à sable.
+    lb=os.path.join(h,".local","bin")
+    for n in (os.listdir(lb) if os.path.isdir(lb) else []):
+        f=os.path.join(lb,n)
+        if os.path.islink(f):
+            z=os.path.dirname(os.path.dirname(os.path.realpath(f)))
+            if z.count("/")>=3 and (sous(d,z) or sous(z,d)): sys.exit("dossier refusé en écriture (dépôt d’outils "+z+") : "+d)' "$d" "$SANDBOX" "${CHEMINS[@]}" || { echo "claude-delegate : rien lancé." >&2; exit 2; }
+  done
+fi
 case "$SANDBOX" in read-only|workspace-write|danger-full-access) ;; *) echo "claude-delegate : -S inconnu : $SANDBOX" >&2; exit 2 ;; esac
 
 Q="${CLAUDE_DELEGUE_QUOTA_DIR:-$HOME/.claude/quota}"   # autre dossier : tests seulement
 if [[ -z "${CLAUDE_IGNORER_QUOTA:-}" ]]; then
-  REFUS="$(python3 - "$Q" "${CLAUDE_DELEGUE_SEUIL:-90}" <<'PY'
+  REFUS="$(python3 -I - "$Q" "${CLAUDE_DELEGUE_SEUIL:-90}" <<'PY'
 import json, os, sys, time
 q, seuil = sys.argv[1], float(sys.argv[2]); now = time.time()
 try:
@@ -133,17 +181,6 @@ LOG="$RUNDIR/$STAMP.json"
 printf '%s\n' "$PROMPT" > "$RUNDIR/$STAMP.prompt.md"
 printf '%s\n' "${MODEL:-defaut}" > "$RUNDIR/$STAMP.meta"
 
-# Lectures interdites quel que soit le mode (sauf danger-full-access).
-# Chemins propres à la machine (dossier personnel, etc.) : un par ligne dans ~/.claude/claude-delegue-interdits.txt,
-# fichier local hors dépôt (# pour commenter). Chaque chemin vaut pour les outils de lecture ET pour Bash.
-CHEMINS=("$HOME/.config" "$HOME/.ssh" "$HOME/.claude/.credentials.json" "$HOME/.claude.json" "$HOME/.claude/projects"
-  "$HOME/.codex" "$HOME/.codex-delegue" "$HOME/.gemini")
-if [[ -f "$HOME/.claude/claude-delegue-interdits.txt" ]]; then
-  while IFS= read -r l || [[ -n "$l" ]]; do
-    [[ -z "$l" || "$l" == \#* ]] && continue
-    CHEMINS+=("${l/#\~/$HOME}")
-  done < "$HOME/.claude/claude-delegue-interdits.txt"
-fi
 INTERDITS=()
 for c in "${CHEMINS[@]}"; do INTERDITS+=("Read(/$c)" "Read(/$c/**)"); done
 WEB=""
@@ -161,7 +198,7 @@ case "$SANDBOX" in
       --disallowedTools "${INTERDITS[@]}") ;;
   workspace-write)
     ARGS+=(--tools "Read,Grep,Glob,Edit,Write,Bash$WEB" --permission-mode acceptEdits
-      --settings "$(python3 -c 'import json,sys
+      --settings "$(python3 -I -c 'import json,sys
 print(json.dumps({"sandbox":{"enabled":True,"autoAllowBashIfSandboxed":True,"allowUnsandboxedCommands":False,"filesystem":{"denyRead":sys.argv[1:]}}}))' "${CHEMINS[@]}")"
       --disallowedTools "${INTERDITS[@]}")
     [[ "$RESEAU" == 1 ]] && ARGS+=(--allowedTools WebSearch WebFetch) ;;
@@ -177,7 +214,7 @@ RC=$?
 set -e
 FIN="$(date +%s)"
 
-python3 - "$FLUX" "$RUNDIR/$STAMP.stderr" "$LOG" "$Q/claude-delegue.json" "$RC" "$((FIN - DEBUT))" "$MAXCHARS" "$QUIET" <<'PY'
+python3 -I - "$FLUX" "$RUNDIR/$STAMP.stderr" "$LOG" "$Q/claude-delegue.json" "$RC" "$((FIN - DEBUT))" "$MAXCHARS" "$QUIET" <<'PY'
 import json, os, sys, time
 flux, err, log, quota, rc, duree, maxc, quiet = sys.argv[1:9]
 rc, duree, maxc, quiet = int(rc), int(duree), int(maxc), quiet == "1"
