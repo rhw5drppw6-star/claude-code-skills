@@ -198,6 +198,25 @@ for ligne in open(flux, errors="replace"):
             refus = info
     elif t == "result":
         res = e
+# Relevé du quota de l'abonnement : la barre d'état ne tourne qu'en terminal ; dans l'app de bureau, ce run est
+# souvent la seule source fraîche. Même format que statusline-quota.sh (claude.json, et claude.log.jsonl si ça change).
+fen = next((i.get("unifiedWindows") for i in reversed(limites) if i.get("unifiedWindows")), None)
+if fen:
+    pct = lambda w: round(w["utilization"] * 100) if isinstance((w or {}).get("utilization"), (int, float)) else None
+    f5, f7 = fen.get("five_hour") or {}, fen.get("seven_day") or {}
+    snap = {"ts": int(time.time()), "session": None, "cwd": os.getcwd(), "cinq_h": pct(f5), "cinq_h_raz": f5.get("resetsAt"),
+            "sept_j": pct(f7), "sept_j_raz": f7.get("resetsAt"), "contexte": None, "source": "claude-delegate"}
+    qd = os.path.dirname(quota)
+    try:
+        os.makedirs(qd, exist_ok=True)
+        p = os.path.join(qd, "claude.json")
+        try: avant = json.load(open(p))
+        except Exception: avant = {}
+        open(p + ".tmp", "w").write(json.dumps(snap)); os.replace(p + ".tmp", p)
+        if (avant.get("cinq_h"), avant.get("sept_j")) != (snap["cinq_h"], snap["sept_j"]):
+            open(os.path.join(qd, "claude.log.jsonl"), "a").write(json.dumps(snap) + "\n")
+    except OSError:
+        pass
 reponse = (res or {}).get("result") or ""
 if res and res.get("structured_output") is not None:
     reponse = json.dumps(res["structured_output"], ensure_ascii=False)
