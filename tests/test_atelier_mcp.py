@@ -32,6 +32,7 @@ class Atelier(unittest.TestCase):
             f = self.bin / n; f.write_text(FAUX); f.chmod(0o755)
         f = self.bin / 'claude'; f.write_text(FAUX_CLAUDE); f.chmod(0o755)
         self.log, self.vivants = r / 'claude.log', r / 'vivants.json'
+        self.agy_ok = r / 'agy-auto-autorise'; self.agy_ok.write_text('test\n')
     def tearDown(self):
         for t in self.taches.glob('*/meta.json'):
             m = json.loads(t.read_text())
@@ -41,7 +42,7 @@ class Atelier(unittest.TestCase):
 
     def session(self, *msgs, **env):
         e = dict(os.environ, ATELIER_BIN=str(self.bin), ATELIER_TACHES=str(self.taches), ATELIER_INTERDITS=str(self.interdits),
-                 ATELIER_REPARTITION=str(self.repart), ATELIER_QUOTA_DIR=str(self.quota),
+                 ATELIER_REPARTITION=str(self.repart), ATELIER_QUOTA_DIR=str(self.quota), ATELIER_AGY_AUTORISATION=str(self.agy_ok),
                  ANTHROPIC_API_KEY='cle-de-test', **env)
         for k in ('ATELIER_PROFONDEUR', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_ENTRYPOINT'): e.pop(k, None)
         e.update(FAUX_LOG=str(self.log), FAUX_VIVANTS=str(self.vivants)); e.update(env)
@@ -67,6 +68,16 @@ class Atelier(unittest.TestCase):
     def test_outils(self):
         r = self.session({'method': 'tools/list'})[0]
         self.assertEqual({o['name'] for o in r['result']['tools']}, {'deleguer', 'choisir', 'suivre', 'lister', 'annuler', 'quotas'})
+
+    def test_agy_coupe_par_defaut(self):
+        self.agy_ok.unlink()
+        t, err = self.texte(self.session(self.appel('deleguer', fournisseur='agy', consigne='Explore le dossier.', dossier=str(self.projet)))[0])
+        self.assertTrue(err); self.assertIn('appels automatiques désactivés', t)
+        self.assertFalse(self.taches.exists() and any(self.taches.iterdir()), 'aucune tâche créée, aucun processus lancé')
+        c, err = self.choix(role='exploration'); self.assertFalse(err, c)
+        self.assertNotEqual(c['fournisseur'], 'agy'); self.assertIn('agy écarté', c['pourquoi'][0])
+        self.bloquer('claude-delegue'); self.bloquer('codex', 'defaut')
+        t, err = self.choix(role='cadrage', accepter_repli=True); self.assertTrue(err); self.assertNotIn('Remplaçant disponible : agy', t)
 
     def test_claude_lecture(self):
         s = self.suivre(self.lancer(fournisseur='claude', consigne='Relis ce projet et dis-moi tout.', dossier=str(self.projet)))

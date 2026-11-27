@@ -170,6 +170,8 @@ def deleguer(a):
             a = dict(a, modele=choix["modele"])
     if f not in DELEGUES:
         return erreur("fournisseur : claude, codex ou agy (ou bien donne un rôle : " + ", ".join(roles_connus()) + ")")
+    if f == "agy" and not agy_autorise():
+        return erreur(AGY_COUPE)
     consigne = (a.get("consigne") or "").strip()
     if len(consigne) < 10:
         return erreur("consigne : écris une consigne complète (l'autre IA ne voit rien de ta conversation)")
@@ -300,6 +302,15 @@ def reveiller(tdir):
 REPARTITION = Path(os.environ.get("ATELIER_REPARTITION", HOME / ".claude" / "atelier" / "repartition.json"))
 QUOTA = Path(os.environ.get("ATELIER_QUOTA_DIR", HOME / ".claude" / "quota"))
 AGY_DEFAUT = os.environ.get("AGY_MODEL", "gemini-3.8-flash-high")
+# Décision du porteur (27/11/2026) : agy n'est plus appelé automatiquement (risque pour l'abonnement Google). Le code reste ;
+# seul le fichier ci-dessous, créé par le porteur lui-même, le réactive (agy-delegate a le même verrou). Variable : tests seulement.
+AGY_AUTORISATION = Path(os.environ.get("ATELIER_AGY_AUTORISATION", HOME / ".claude" / "atelier" / "agy-auto-autorise"))
+AGY_COUPE = ("agy : appels automatiques désactivés le 27/11/2026 (décision du porteur, risque pour l'abonnement Google). "
+             "Remise manuelle : écris la consigne dans un fichier du projet et demande au porteur de la lancer lui-même dans Antigravity.")
+
+
+def agy_autorise():
+    return AGY_AUTORISATION.is_file()
 
 
 def _c(f, m=None):
@@ -400,6 +411,9 @@ def choisir_fournisseur(role, auteur=None, accepter_repli=False):
         f, m = c["fournisseur"], c.get("modele")
         if auteur and f == auteur:
             etapes.append(f"{f} écarté : c'est l'auteur")
+            continue
+        if f == "agy" and not agy_autorise():
+            etapes.append("agy écarté : appels automatiques désactivés (remise manuelle)")
             continue
         ok, raison = disponible(f, m, seuil)
         nom = f + (f" ({m})" if m else "")

@@ -33,6 +33,9 @@ class AgyDelegateTest(unittest.TestCase):
         agy.write_text(FAUX_AGY, encoding="utf-8")
         agy.chmod(0o755)
         self.quota = self.home / ".claude" / "quota" / "agy.json"
+        self.autorisation = self.home / ".claude" / "atelier" / "agy-auto-autorise"
+        self.autorisation.parent.mkdir(parents=True)
+        self.autorisation.write_text("test\n", encoding="utf-8")
         self.preparer("Bonjour")
 
     def preparer(self, reponse, stderr="", rc=0, stdout=None):
@@ -70,6 +73,15 @@ class AgyDelegateTest(unittest.TestCase):
 
     def agy_appele(self):
         return (self.faux / "appels").exists()
+
+    def test_coupe_sans_autorisation_du_porteur(self):
+        self.autorisation.unlink()
+        r = self.lancer()
+        self.assertEqual(r.returncode, 78, r.stderr)
+        self.assertIn("appels automatiques vers Antigravity désactivés", r.stderr)
+        self.assertFalse(self.agy_appele(), "agy ne doit pas être lancé")
+        r = self.lancer(env_en_plus={"AGY_IGNORER_QUOTA": "1", "AGY_AUTORISATION": "/etc/hosts"})
+        self.assertEqual(r.returncode, 78, "aucune variable ne lève le verrou")
 
     def test_reponse_normale(self):
         r = self.lancer()

@@ -9,6 +9,11 @@ description: >-
   dit « délègue », « agy », « fais bosser le sous-agent », « recherche approfondie ».
 ---
 
+> **Désactivé le 27/11/2026 (décision du porteur).** Plus aucun appel automatique vers Antigravity : `agy-delegate` sort en code 78,
+> les règles de Claude Code et de Codex refusent `agy`. FAQ Google : envelopper agy dans un agent ou une app tiers n'est pas pris en
+> charge sur les forfaits grand public. À la place : déléguer à Codex ou Claude (`atelier`), ou préparer une consigne que le porteur
+> lance lui-même dans Antigravity (remise manuelle).
+
 # Déléguer à agy (Antigravity CLI)
 
 ## Principe

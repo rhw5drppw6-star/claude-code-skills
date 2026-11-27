@@ -27,6 +27,15 @@
 set -euo pipefail
 umask 077   # archives (consignes, réponses) lisibles par le seul porteur
 
+# Décision du porteur (27/11/2026) : plus aucun appel automatique vers Antigravity sur l'abonnement grand public.
+# FAQ Google : « Wrapping agy inside third-party coding agents or applications … is not supported under consumer plans ».
+# Le code reste en place ; il ne tourne que si le porteur crée lui-même ce fichier (aucune variable ne le remplace).
+if [[ ! -f "$HOME/.claude/atelier/agy-auto-autorise" ]]; then
+  echo "agy-delegate : appels automatiques vers Antigravity désactivés (décision du porteur du 27/11/2026)." >&2
+  echo "Remise manuelle : écris la consigne dans un fichier et demande au porteur de la lancer lui-même dans Antigravity." >&2
+  exit 78
+fi
+
 MODEL="${AGY_MODEL:-gemini-3.8-flash-high}"
 EFFORT="high"
 CONV=""
