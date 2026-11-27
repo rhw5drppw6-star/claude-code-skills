@@ -39,7 +39,7 @@ SESSION_OK = re.compile(r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 PROF_MAX = int(os.environ.get("ATELIER_PROFONDEUR_MAX", "2"))
 MAX_PARALLELE = int(os.environ.get("ATELIER_MAX_PARALLELE", "2"))
 MAX_JOUR = int(os.environ.get("ATELIER_MAX_JOUR", "30"))
-DELEGUES = {"claude": "claude-delegate", "codex": "codex-delegate", "agy": "agy-delegate"}
+DELEGUES = {"claude": "claude-delegate", "codex": "codex-delegate", "agy": "agy-delegate", "openrouter": "openrouter-delegate"}
 ID_TACHE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 MODELE_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
@@ -169,9 +169,15 @@ def deleguer(a):
         if not a.get("modele") and choix.get("modele"):
             a = dict(a, modele=choix["modele"])
     if f not in DELEGUES:
-        return erreur("fournisseur : claude, codex ou agy (ou bien donne un rôle : " + ", ".join(roles_connus()) + ")")
+        return erreur("fournisseur : claude, codex, openrouter ou agy (ou bien donne un rôle : " + ", ".join(roles_connus()) + ")")
     if f == "agy" and not agy_autorise():
         return erreur(AGY_COUPE)
+    if f == "openrouter":
+        if a.get("mode", "lecture") != "lecture":
+            return erreur("openrouter : lecture seulement (le modèle n'a accès à aucun fichier ; il ne fait que répondre)")
+        ok, raison = disponible("openrouter", None, 100)
+        if not ok:
+            return erreur(f"openrouter indisponible : {raison}")
     consigne = (a.get("consigne") or "").strip()
     if len(consigne) < 10:
         return erreur("consigne : écris une consigne complète (l'autre IA ne voit rien de ta conversation)")
@@ -212,6 +218,9 @@ def _deleguer(a, f, mode, consigne, choix):
         avert = "agy n'a pas de bac à sable : le mode lecture est une consigne, pas une barrière."
     elif f == "agy":
         avert = "agy n'a pas de bac à sable : il peut écrire hors du dossier et lancer toute commande."
+    elif f == "openrouter":
+        avert = ("openrouter : modèle gratuit sans accès aux fichiers ; la consigne part chez OpenRouter et un fournisseur tiers "
+                 "(rien de personnel) ; réponse moins fiable, à vérifier.")
     (d / "consigne.md").write_text(texte)
     cmd = [DELEGUES[f], "-q", "-d", str(dossier), "-f", str(d / "consigne.md")]
     if f in ("claude", "codex"):
@@ -335,7 +344,8 @@ REPARTITION_DEFAUT = {
         "interface": {"description": "écrans, parcours utilisateur, intégration visuelle",
                       "ordre": [_c("agy"), _c("claude", "sonnet"), _c("codex")]},
         "redaction": {"description": "texte soigné en français, documentation", "ordre": [_c("claude", "sonnet"), _c("codex"), _c("agy")]},
-        "simple": {"description": "question courte, petite transformation", "ordre": [_c("claude", "haiku"), _c("agy"), _c("codex")]},
+        "simple": {"description": "question courte, petite transformation, texte non sensible",
+                   "ordre": [_c("openrouter"), _c("claude", "haiku"), _c("codex")]},
     },
 }
 
@@ -390,6 +400,17 @@ def disponible(f, modele, seuil):
                 if v is not None and v >= seuil and (s.get(raz) or now + 1) > now:
                     q = time.strftime('%a %d/%m %H:%M', time.localtime(s[raz])) if s.get(raz) else "?"
                     return False, f"Claude {cle} à {v} % (seuil {seuil} %), remise à zéro {q}"
+        return True, "disponible"
+    if f == "openrouter":
+        try:
+            q = json.loads((QUOTA / "openrouter.json").read_text())
+        except Exception:
+            q = {}
+        if q.get("raz", 0) > now:
+            return False, f"quota openrouter jusqu'au {time.strftime('%a %d/%m %H:%M', time.localtime(q['raz']))}"
+        plafond = int(os.environ.get("OPENROUTER_MAX_JOUR", "45"))
+        if q.get("jour") == time.strftime("%Y-%m-%d") and q.get("appels", 0) >= plafond:
+            return False, f"openrouter : {plafond} appels gratuits déjà faits aujourd'hui"
         return True, "disponible"
     cle = modele or ("defaut" if f == "codex" else AGY_DEFAUT)
     r = _raz(f, cle)
@@ -550,15 +571,15 @@ def erreur(msg):
 
 OUTILS = [
     {"name": "deleguer", "fn": deleguer,
-     "description": "Confie une tâche à une autre IA (claude, codex ou agy), sur l'abonnement du porteur, dans un dossier. "
+     "description": "Confie une tâche à une autre IA (claude, codex ; openrouter = modèle gratuit sans fichiers, texte non sensible ; agy coupé), sur l'abonnement du porteur, dans un dossier. "
                     "Lance en arrière-plan et rend un id ; la réponse s'obtient avec `suivre`, à rappeler jusqu'à la fin sans terminer ton tour. La consigne doit être complète : "
                     "l'autre IA ne voit rien de cette conversation. Donne soit `fournisseur`, soit `role` : l'Atelier choisit alors "
                     "le fournisseur et le modèle d'après la répartition du porteur et les quotas (voir `choisir`). "
                     "Vérifie toujours le résultat.",
      "inputSchema": {"type": "object", "required": ["consigne", "dossier"], "properties": {
-         "fournisseur": {"type": "string", "enum": ["claude", "codex", "agy"], "description": "Choix explicite ; sinon donner `role`."},
+         "fournisseur": {"type": "string", "enum": ["claude", "codex", "agy", "openrouter"], "description": "Choix explicite ; sinon donner `role`."},
          "role": {"type": "string", "description": "cadrage, revue, code, tests, exploration, interface, redaction, simple (liste à jour : `choisir` sans argument)."},
-         "auteur": {"type": "string", "enum": ["claude", "codex", "agy"], "description": "Pour une revue : qui a écrit l'objet relu ; il est écarté. Donne ton propre fournisseur."},
+         "auteur": {"type": "string", "enum": ["claude", "codex", "agy", "openrouter"], "description": "Pour une revue : qui a écrit l'objet relu ; il est écarté. Donne ton propre fournisseur."},
          "accepter_repli": {"type": "boolean", "description": "Si le premier choix est bloqué par un quota : prendre le suivant. Seulement avec l'accord du porteur."},
          "consigne": {"type": "string", "description": "Prompt autonome : contexte, tâche, fichiers, contraintes, format de réponse compact."},
          "dossier": {"type": "string", "description": "Chemin absolu du dossier de travail (le projet)."},
@@ -574,7 +595,7 @@ OUTILS = [
      "description": "Sans argument : la répartition des rôles (qui fait quoi, par ordre de préférence). Avec `role` : quel fournisseur "
                     "et quel modèle seraient choisis maintenant, et pourquoi (quotas compris), sans rien lancer.",
      "inputSchema": {"type": "object", "properties": {
-         "role": {"type": "string"}, "auteur": {"type": "string", "enum": ["claude", "codex", "agy"]},
+         "role": {"type": "string"}, "auteur": {"type": "string", "enum": ["claude", "codex", "agy", "openrouter"]},
          "accepter_repli": {"type": "boolean"}}}},
     {"name": "suivre", "fn": suivre,
      "description": "État d'une tâche déléguée et, si elle est finie, sa réponse. attendre_secondes (0 à 50) attend la fin avant de répondre. "

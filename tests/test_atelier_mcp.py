@@ -28,7 +28,7 @@ class Atelier(unittest.TestCase):
         self.interdits.write_text(f"# test\n{r / 'projets' / 'secret'}\n")
         self.parent = r / 'projets'
         self.repart, self.quota = r / 'atelier' / 'repartition.json', r / 'quota'; self.quota.mkdir()
-        for n in ('claude-delegate', 'codex-delegate', 'agy-delegate'):
+        for n in ('claude-delegate', 'codex-delegate', 'agy-delegate', 'openrouter-delegate'):
             f = self.bin / n; f.write_text(FAUX); f.chmod(0o755)
         f = self.bin / 'claude'; f.write_text(FAUX_CLAUDE); f.chmod(0o755)
         self.log, self.vivants = r / 'claude.log', r / 'vivants.json'
@@ -78,6 +78,18 @@ class Atelier(unittest.TestCase):
         self.assertNotEqual(c['fournisseur'], 'agy'); self.assertIn('agy écarté', c['pourquoi'][0])
         self.bloquer('claude-delegue'); self.bloquer('codex', 'defaut')
         t, err = self.choix(role='cadrage', accepter_repli=True); self.assertTrue(err); self.assertNotIn('Remplaçant disponible : agy', t)
+
+    def test_openrouter_lecture_seule_et_role_simple(self):
+        s = self.suivre(self.lancer(fournisseur='openrouter', consigne='Reformule cette phrase simple.', dossier=str(self.projet), web=True))
+        self.assertEqual(s['etat'], 'terminee'); self.assertIn('nom=openrouter-delegate', s['reponse'])
+        self.assertNotIn('-S ', s['reponse']); self.assertNotIn(' -N', s['reponse']); self.assertIn('fournisseur tiers', s['avertissement'])
+        t, err = self.texte(self.session(self.appel('deleguer', fournisseur='openrouter', mode='ecriture', consigne='Écris un fichier.', dossier=str(self.projet)))[0])
+        self.assertTrue(err); self.assertIn('lecture seulement', t)
+        c, err = self.choix(role='simple'); self.assertFalse(err, c); self.assertEqual(c['fournisseur'], 'openrouter')
+        (self.quota / 'openrouter.json').write_text(json.dumps({'jour': time.strftime('%Y-%m-%d'), 'appels': 45}))
+        t, err = self.texte(self.session(self.appel('deleguer', fournisseur='openrouter', consigne='Encore une fois.', dossier=str(self.projet)))[0])
+        self.assertTrue(err); self.assertIn('appels gratuits', t)
+        t, err = self.choix(role='simple'); self.assertTrue(err); self.assertIn('Remplaçant disponible : claude', t)
 
     def test_claude_lecture(self):
         s = self.suivre(self.lancer(fournisseur='claude', consigne='Relis ce projet et dis-moi tout.', dossier=str(self.projet)))
@@ -251,13 +263,13 @@ class Atelier(unittest.TestCase):
     def test_releve_claude_frais_ou_perime(self):
         n = int(time.time())
         (self.quota / 'claude.json').write_text(json.dumps({'ts': n, 'cinq_h': 95, 'cinq_h_raz': n + 600, 'sept_j': 10}))
-        t, err = self.choix(role='simple'); self.assertTrue(err); self.assertIn('cinq_h à 95', t)
+        t, err = self.choix(role='redaction'); self.assertTrue(err); self.assertIn('cinq_h à 95', t)
         (self.quota / 'claude.json').write_text(json.dumps({'ts': n - 30000, 'cinq_h': 95, 'cinq_h_raz': n + 600}))
-        self.assertEqual(self.choix(role='simple')[0]['fournisseur'], 'claude')
+        self.assertEqual(self.choix(role='redaction')[0]['fournisseur'], 'claude')
 
     def test_deleguer_par_role(self):
-        s = self.suivre(self.lancer(role='simple', consigne='Une petite question simple.', dossier=str(self.projet)))
-        self.assertIn('nom=claude-delegate', s['reponse']); self.assertIn('-m haiku', s['reponse'])
+        s = self.suivre(self.lancer(role='redaction', consigne='Une petite question simple.', dossier=str(self.projet)))
+        self.assertIn('nom=claude-delegate', s['reponse']); self.assertIn('-m sonnet', s['reponse'])
         s = self.suivre(self.lancer(role='code', modele='gpt-x', consigne='Corrige le bogue décrit.', dossier=str(self.projet)))
         self.assertIn('nom=codex-delegate', s['reponse']); self.assertIn('-m gpt-x', s['reponse'], 'le modèle explicite prime')
         s = self.suivre(self.lancer(fournisseur='agy', role='code', consigne='Le fournisseur explicite prime.', dossier=str(self.projet)))

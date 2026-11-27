@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""openrouter-delegate — confie une petite tâche TEXTE à un modèle GRATUIT d'OpenRouter (décision du porteur, 27/11/2026).
+
+Même usage que claude-delegate, codex-delegate et agy-delegate (archive, code 75 sur quota), avec ces différences :
+- le modèle n'a AUCUN accès aux fichiers ni aux commandes : tout ce qu'il doit savoir doit être dans la consigne ;
+- la consigne part chez OpenRouter et chez le fournisseur du modèle gratuit : rien de personnel ni de secret (filtré) ;
+- ZÉRO dépense : modèle obligatoirement « :free » ET listé à 0 € dans la liste publique d'OpenRouter ; refus sur 402 (paiement
+  demandé) ; la clé doit venir d'un compte SANS crédit (à la charge du porteur) ;
+- quota : au plus OPENROUTER_MAX_JOUR appels par jour (défaut 45, sous la limite gratuite de 50) ; 429 → code 75.
+
+Usage :
+  openrouter-delegate [-m MODELE] [-n CARACTERES] [-q] -f consigne.md
+  openrouter-delegate [options] "consigne"
+  (-d, -e, -S, -N sont acceptés pour être appelé comme les autres délégués, et ignorés : pas de fichiers, pas d'effort.)
+Clé : ~/.config/cles-api/atelier-openrouter.env, ligne OPENROUTER_API_KEY=… (jamais affichée, jamais archivée).
+Codes : 0 réussi · 2 usage · 75 quota (réessayer plus tard) · 78 refusé (dépense, contenu sensible, clé absente) · 1 erreur.
+Archive : ~/.claude/openrouter-runs/<horodatage>.{prompt.md,json}.
+"""
+import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
+from pathlib import Path
+
+os.umask(0o077)
+HOME = Path.home()
+CLE = HOME / ".config" / "cles-api" / "atelier-openrouter.env"
+QUOTA = HOME / ".claude" / "quota" / "openrouter.json"
+CACHE_MODELES = HOME / ".claude" / "quota" / "openrouter-modeles.json"
+RUNS = HOME / ".claude" / "openrouter-runs"
+MODELE_DEFAUT = os.environ.get("OPENROUTER_MODELE", "nvidia/nemotron-3-ultra-550b-a55b:free")
+MAX_JOUR = int(os.environ.get("OPENROUTER_MAX_JOUR", "45"))
+MAX_CONSIGNE = 60000
+INTERDITS = [
+    (re.compile(r"sk-(or-|ant-)?[A-Za-z0-9_-]{20,}"), "clé d'API"),
+    (re.compile(r"AIza[0-9A-Za-z_-]{30,}"), "clé Google"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{30,}"), "jeton GitHub"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "clé privée"),
+    (re.compile(r"5 - Personnel|cles-api|\.ssh/|auth\.json|\.credentials\.json", re.I), "chemin personnel ou d'identifiants"),
+]
+
+
+def sortir(code, msg):
+    print(f"openrouter-delegate : {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def base_url():
+    """L'adresse ne peut être changée que vers la machine locale (tests) : la clé ne part jamais ailleurs que chez OpenRouter."""
+    b = os.environ.get("OPENROUTER_BASE_URL")
+    if not b:
+        return "https://openrouter.ai/api/v1"
+    h = urllib.parse.urlparse(b).hostname
+    if h not in ("127.0.0.1", "localhost"):
+        sortir(2, "OPENROUTER_BASE_URL refusée : seule la machine locale est permise (tests)")
+    return b.rstrip("/")
+
+
+def lire_cle():
+    if not CLE.is_file() or CLE.is_symlink():
+        sortir(78, f"clé absente : crée {CLE} (OPENROUTER_API_KEY=…) avec une clé d'un compte SANS crédit")
+    for l in CLE.read_text().splitlines():
+        l = l.strip()
+        if l.startswith("OPENROUTER_API_KEY="):
+            v = l.split("=", 1)[1].strip().strip('"').strip("'")
+            if v:
+                return v
+    sortir(78, f"OPENROUTER_API_KEY absente de {CLE}")
+
+
+def lire_json(f, defaut):
+    try:
+        return json.loads(f.read_text())
+    except (OSError, ValueError):
+        return defaut
+
+
+def ecrire_json(f, d):
+    f.parent.mkdir(parents=True, exist_ok=True)
+    t = f.with_suffix(".tmp")
+    t.write_text(json.dumps(d, ensure_ascii=False, indent=1))
+    os.replace(t, f)
+
+
+def http(url, donnees=None, cle=None, delai=300):
+    entetes = {"Content-Type": "application/json", "X-Title": "Atelier"}
+    if cle:
+        entetes["Authorization"] = f"Bearer {cle}"
+    req = urllib.request.Request(url, data=json.dumps(donnees).encode() if donnees is not None else None, headers=entetes)
+    with urllib.request.urlopen(req, timeout=delai) as r:
+        return json.loads(r.read().decode())
+
+
+def modele_gratuit(modele, base):
+    """Double verrou : suffixe « :free » ET prix 0/0 dans la liste publique (mise en cache 6 h)."""
+    if not modele.endswith(":free"):
+        sortir(78, f"modèle refusé : {modele} n'est pas un modèle gratuit (« :free »). Aucune dépense permise.")
+    c = lire_json(CACHE_MODELES, {})
+    if c.get("base") != base or time.time() - c.get("ts", 0) > 6 * 3600:
+        try:
+            liste = http(f"{base}/models", delai=60).get("data", [])
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            sortir(1, f"liste des modèles illisible ({e}) : impossible de vérifier la gratuité, rien n'est envoyé")
+        gratuits = sorted(m["id"] for m in liste if m.get("id", "").endswith(":free")
+                          and str((m.get("pricing") or {}).get("prompt")) in ("0", "0.0")
+                          and str((m.get("pricing") or {}).get("completion")) in ("0", "0.0"))
+        c = {"ts": time.time(), "base": base, "gratuits": gratuits}
+        ecrire_json(CACHE_MODELES, c)
+    if modele not in c["gratuits"]:
+        sortir(78, f"modèle refusé : {modele} n'est pas listé gratuit par OpenRouter. Gratuits : " + ", ".join(c["gratuits"][:12]))
+
+
+def verifier_quota():
+    q = lire_json(QUOTA, {})
+    now = time.time()
+    if q.get("raz", 0) > now:
+        sortir(75, f"quota OpenRouter atteint, réessayer après {time.strftime('%H:%M', time.localtime(q['raz']))}")
+    jour = time.strftime("%Y-%m-%d")
+    if q.get("jour") == jour and q.get("appels", 0) >= MAX_JOUR:
+        sortir(75, f"plafond de {MAX_JOUR} appels gratuits par jour atteint (OPENROUTER_MAX_JOUR)")
+    return q
+
+
+def compter(q):
+    jour = time.strftime("%Y-%m-%d")
+    q = {"jour": jour, "appels": (q.get("appels", 0) if q.get("jour") == jour else 0) + 1, "raz": q.get("raz", 0)}
+    ecrire_json(QUOTA, q)
+
+
+def principal(argv):
+    modele, maxc, silencieux, fichier, reste = MODELE_DEFAUT, 6000, False, None, []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-m", "-n", "-f", "-d", "-e", "-S") and i + 1 < len(argv):
+            v = argv[i + 1]
+            if a == "-m":
+                modele = v
+            elif a == "-n":
+                maxc = int(v)
+            elif a == "-f":
+                fichier = v
+            i += 2
+            continue
+        if a in ("-q", "-N"):
+            silencieux = silencieux or a == "-q"
+            i += 1
+            continue
+        if a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        if a.startswith("-"):
+            sortir(2, f"option inconnue : {a}")
+        reste.append(a)
+        i += 1
+    consigne = Path(fichier).read_text() if fichier else " ".join(reste) if reste else (sys.stdin.read() if not sys.stdin.isatty() else "")
+    consigne = consigne.strip()
+    if not consigne:
+        sortir(2, "aucune consigne")
+    if len(consigne) > MAX_CONSIGNE:
+        sortir(2, f"consigne trop longue ({len(consigne)} caractères, {MAX_CONSIGNE} au plus)")
+    for motif, nom in INTERDITS:
+        if motif.search(consigne):
+            sortir(78, f"consigne refusée : elle contient un {nom}. Rien de personnel ni de secret ne part chez OpenRouter.")
+    base = base_url()
+    q = verifier_quota()
+    modele_gratuit(modele, base)
+    cle = lire_cle()
+    RUNS.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S-") + str(os.getpid())
+    (RUNS / f"{stamp}.prompt.md").write_text(consigne)
+    debut = time.time()
+    compter(q)
+    try:
+        r = http(f"{base}/chat/completions", {"model": modele, "messages": [{"role": "user", "content": consigne}]}, cle=cle)
+    except urllib.error.HTTPError as e:
+        corps = e.read().decode(errors="replace")[:500]
+        archive = {"status": f"HTTP {e.code}", "response": "", "model": modele, "duration_seconds": round(time.time() - debut, 1), "erreur": corps}
+        ecrire_json(RUNS / f"{stamp}.json", archive)
+        if e.code == 402:
+            sortir(78, "OpenRouter demande un paiement (402) : refusé. Vérifie que le compte n'a pas de solde négatif ; aucune dépense permise.")
+        if e.code == 429:
+            attente = int(e.headers.get("Retry-After") or 60)
+            ecrire_json(QUOTA, dict(lire_json(QUOTA, {}), raz=time.time() + max(attente, 60)))
+            sortir(75, f"limite d'OpenRouter atteinte (429), réessayer dans {max(attente, 60)} s")
+        sortir(1, f"erreur HTTP {e.code} : {corps}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        ecrire_json(RUNS / f"{stamp}.json", {"status": "ERREUR", "response": "", "model": modele, "erreur": str(e)})
+        sortir(1, f"appel impossible : {e}")
+    choix = (r.get("choices") or [{}])[0]
+    reponse = ((choix.get("message") or {}).get("content") or "").strip()
+    u = r.get("usage") or {}
+    archive = {"status": "SUCCESS" if reponse else "VIDE", "response": reponse, "model": r.get("model", modele),
+               "duration_seconds": round(time.time() - debut, 1),
+               "usage": {"input_tokens": u.get("prompt_tokens"), "output_tokens": u.get("completion_tokens")}}
+    ecrire_json(RUNS / f"{stamp}.json", archive)
+    if not reponse:
+        sortir(1, "réponse vide")
+    print(reponse if len(reponse) <= maxc else reponse[:maxc] + f"\n…[tronqué : {len(reponse)} caractères, voir {RUNS / (stamp + '.json')}]")
+    if not silencieux:
+        print(f"\n--- openrouter: status=SUCCESS modèle={archive['model']} durée={archive['duration_seconds']}s "
+              f"tokens in={archive['usage']['input_tokens']} out={archive['usage']['output_tokens']} log={RUNS / (stamp + '.json')}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(principal(sys.argv[1:]))
