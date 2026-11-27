@@ -11,6 +11,13 @@ echo "nom=$(basename "$0") prof=$ATELIER_PROFONDEUR cle=${ANTHROPIC_API_KEY:-auc
 echo "args=$*"
 echo "consigne=$(cat "$(echo "$@" | sed 's/.*-f //; s/ .*//')")"
 '''
+# Faux claude : « agents --json » rend la liste de $FAUX_VIVANTS ; le reste est noté dans $FAUX_LOG (arguments, dossier).
+FAUX_CLAUDE = '''#!/bin/sh
+if [ "$1" = agents ]; then cat "${FAUX_VIVANTS:-/dev/null}" 2>/dev/null || echo '[]'; exit 0; fi
+printf '%s\\n' "pwd=$(pwd -P) cle=${ANTHROPIC_API_KEY:-aucune} prof=${ATELIER_PROFONDEUR:-aucune}" "$@" >> "${FAUX_LOG:-/dev/null}"
+echo "backgrounded · faux"
+'''
+SID = '0123abcd-4567-89ab-cdef-0123456789ab'
 
 class Atelier(unittest.TestCase):
     def setUp(self):
@@ -23,6 +30,8 @@ class Atelier(unittest.TestCase):
         self.repart, self.quota = r / 'atelier' / 'repartition.json', r / 'quota'; self.quota.mkdir()
         for n in ('claude-delegate', 'codex-delegate', 'agy-delegate'):
             f = self.bin / n; f.write_text(FAUX); f.chmod(0o755)
+        f = self.bin / 'claude'; f.write_text(FAUX_CLAUDE); f.chmod(0o755)
+        self.log, self.vivants = r / 'claude.log', r / 'vivants.json'
     def tearDown(self):
         for t in self.taches.glob('*/meta.json'):
             m = json.loads(t.read_text())
@@ -34,7 +43,8 @@ class Atelier(unittest.TestCase):
         e = dict(os.environ, ATELIER_BIN=str(self.bin), ATELIER_TACHES=str(self.taches), ATELIER_INTERDITS=str(self.interdits),
                  ATELIER_REPARTITION=str(self.repart), ATELIER_QUOTA_DIR=str(self.quota),
                  ANTHROPIC_API_KEY='cle-de-test', **env)
-        e.pop('ATELIER_PROFONDEUR', None); e.update(env)
+        for k in ('ATELIER_PROFONDEUR', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_ENTRYPOINT'): e.pop(k, None)
+        e.update(FAUX_LOG=str(self.log), FAUX_VIVANTS=str(self.vivants)); e.update(env)
         entree = [{'jsonrpc': '2.0', 'id': 0, 'method': 'initialize', 'params': {'protocolVersion': '2025-06-18'}},
                   {'jsonrpc': '2.0', 'method': 'notifications/initialized'}]
         entree += [{'jsonrpc': '2.0', 'id': i + 1, **m} for i, m in enumerate(msgs)]
@@ -101,6 +111,62 @@ class Atelier(unittest.TestCase):
     def test_quota(self):
         s = self.suivre(self.lancer(fournisseur='codex', consigne='QUOTA simulé, consigne longue.', dossier=str(self.projet)))
         self.assertEqual(s['code'], 75); self.assertEqual(s['etat'], 'quota'); self.assertIn('quota atteint', s['erreurs'])
+
+    def test_suivre_plusieurs_rend_la_main_au_premier_fini(self):
+        lent = self.lancer(fournisseur='claude', consigne='DORT longtemps, consigne.', dossier=str(self.projet))
+        vite = self.lancer(fournisseur='codex', consigne='Écris les tests manquants.', dossier=str(self.projet))
+        debut = time.time()
+        t, err = self.texte(self.session(self.appel('suivre', ids=[lent, vite], attendre_secondes=40))[0])
+        self.assertFalse(err, t); r = json.loads(t)
+        self.assertLess(time.time() - debut, 30, 'suivre a attendu la tâche lente')
+        etats = {x['id']: x['etat'] for x in r['taches']}
+        self.assertEqual(etats[lent], 'en_cours'); self.assertNotEqual(etats[vite], 'en_cours')
+        self.assertEqual(r['en_cours'], [lent]); self.assertIn('Ne termine pas ton tour', r['suite'])
+        self.assertIn('reponse', next(x for x in r['taches'] if x['id'] == vite))
+        self.assertIn('Ne termine pas ton tour', self.suivre(lent, 0)['suite'])
+        self.session(self.appel('annuler', id=lent))
+        t, err = self.texte(self.session(self.appel('suivre', ids=['inconnue-1']))[0]); self.assertTrue(err)
+
+    def deleguer_brut(self, env, **a):
+        t, err = self.texte(self.session(self.appel('deleguer', **a), **env)[0]); self.assertFalse(err, t); return json.loads(t)
+    def attendre_reveil(self, tid):
+        f = self.taches / tid / 'reveil.txt'
+        for _ in range(100):
+            if f.exists(): return f.read_text()
+            time.sleep(0.1)
+        self.fail('reveil.txt jamais écrit')
+
+    def test_reveil_session_cli_fermee(self):
+        r = self.deleguer_brut({'CLAUDE_CODE_SESSION_ID': SID, 'CLAUDE_CODE_ENTRYPOINT': 'cli'},
+                               fournisseur='codex', consigne='Écris les tests manquants.', dossier=str(self.projet), titre='Tests X')
+        self.assertIn('relancée', r['reveil'])
+        self.assertIn('relance de ' + SID + ' : code 0', self.attendre_reveil(r['id']))
+        l = self.log.read_text().splitlines()
+        self.assertEqual(l[1:5], ['--bg', '--resume', SID, '--'])
+        self.assertIn(r['id'], l[5]); self.assertIn('Tests X', l[5]); self.assertIn('suivre', l[5]); self.assertIn(str(self.taches / r['id'] / 'sortie.txt'), l[5])
+        self.assertIn('pwd=' + os.path.realpath(os.getcwd()), l[0]); self.assertIn('cle=aucune prof=aucune', l[0])
+
+    def test_reveil_jamais_une_session_ouverte(self):
+        self.vivants.write_text(json.dumps([{'sessionId': SID, 'status': 'idle'}]))
+        r = self.deleguer_brut({'CLAUDE_CODE_SESSION_ID': SID, 'CLAUDE_CODE_ENTRYPOINT': 'cli'},
+                               fournisseur='codex', consigne='Écris les tests manquants.', dossier=str(self.projet))
+        self.assertIn('encore ouverte', self.attendre_reveil(r['id'])); self.assertFalse(self.log.exists())
+
+    def test_pas_de_reveil_app_de_bureau_ni_desactive_ni_delegue(self):
+        cas = [({'CLAUDE_CODE_SESSION_ID': SID, 'CLAUDE_CODE_ENTRYPOINT': 'claude-desktop'}, {}, 'app de bureau'),
+               ({'CLAUDE_CODE_SESSION_ID': SID, 'CLAUDE_CODE_ENTRYPOINT': 'cli'}, {'reveiller': False}, 'désactivé'),
+               ({'CLAUDE_CODE_SESSION_ID': SID, 'CLAUDE_CODE_ENTRYPOINT': 'cli', 'ATELIER_PROFONDEUR': '1'}, {}, 'délégué'),
+               ({'CLAUDE_CODE_SESSION_ID': 'pas-un-id; rm -rf', 'CLAUDE_CODE_ENTRYPOINT': 'cli'}, {}, 'inconnue')]
+        for env, plus, raison in cas:
+            r = self.deleguer_brut(env, fournisseur='claude', consigne='Relis ce projet et dis-moi tout.', dossier=str(self.projet), **plus)
+            self.assertIn(raison, r['reveil']); self.suivre(r['id'])
+        time.sleep(0.5)
+        self.assertFalse(self.log.exists()); self.assertEqual(list(self.taches.glob('*/reveil.txt')), [])
+
+    def test_reveiller_refuse_un_dossier_hors_taches(self):
+        e = dict(os.environ, ATELIER_TACHES=str(self.taches)); self.taches.mkdir(exist_ok=True)
+        r = subprocess.run([str(OUTIL), '--reveiller', str(self.projet)], env=e, capture_output=True)
+        self.assertEqual(r.returncode, 2)
 
     def test_plafond_et_annulation(self):
         a = self.lancer(fournisseur='claude', consigne='DORT longtemps, consigne.', dossier=str(self.projet))
